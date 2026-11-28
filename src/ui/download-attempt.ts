@@ -17,7 +17,12 @@ export type DownloadAttempt =
 export type DownloadDecision =
   | { action: 'done'; text: string }
   | { action: 'retry' }
-  | { action: 'fail'; message: string };
+  | { action: 'fail'; message: string }
+  /** The service refused because the printer is printing (409, ELEG-203): try again after the print. */
+  | { action: 'afterPrint'; message: string };
+
+/** What the preview card says while it waits for the print to finish. */
+export const AFTER_PRINT_SUFFIX = 'The preview will load when the print finishes.';
 
 export const BODY_STALL_MESSAGE =
   'The printer did not deliver the file (the download stalled or was cut off). ' +
@@ -46,6 +51,10 @@ export function decideDownloadAttempt(
       return { action: 'fail', message: BODY_STALL_MESSAGE };
     case 'status': {
       const msg = serverError(attempt.body);
+      if (attempt.status === 409) {
+        const reason = msg ?? 'The printer does not serve files while a print is running.';
+        return { action: 'afterPrint', message: `${reason} ${AFTER_PRINT_SUFFIX}` };
+      }
       return {
         action: 'fail',
         message: msg ?? `Download failed: HTTP ${attempt.status}`,
