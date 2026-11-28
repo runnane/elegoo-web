@@ -2,6 +2,9 @@
 
 A web frontend + backend service for Elegoo Centauri Carbon 2 (CC2) FDM printers. The Node.js service maintains a single MQTT connection to the printer and exposes state to browsers via WebSocket, REST API, and Prometheus metrics.
 
+<img width="1837" height="1042" alt="image" src="https://github.com/user-attachments/assets/b03b7c2d-72e8-4883-a61d-82243d4f65d5" />
+
+
 ## Features
 
 - **Two-panel dashboard**: Resizable sidebar + main grid, collapsible/reorderable cards, responsive breakpoints
