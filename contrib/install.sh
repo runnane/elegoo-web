@@ -9,7 +9,29 @@ set -e
 INSTALL_DIR="/opt/elegooweb"
 SERVICE_NAME="elegooweb"
 SERVICE_USER="elegooweb"
-SERVICE_PORT="${1:-8088}"
+SERVICE_PORT="8088"
+AUTO_UPDATE=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --auto-update)
+            AUTO_UPDATE=1
+            ;;
+        [0-9]*)
+            SERVICE_PORT="$arg"
+            ;;
+        -h|--help)
+            echo "Usage: sudo bash contrib/install.sh [port] [--auto-update]"
+            echo "  port           Service HTTP port (default: 8088)"
+            echo "  --auto-update  Install & enable nightly print-safe systemd auto-update timer (opt-in)"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg (use --help for usage)" >&2
+            exit 2
+            ;;
+    esac
+done
 
 # Colors
 RED='\033[0;31m'
@@ -268,12 +290,37 @@ find "$INSTALL_DIR" -maxdepth 1 -type f ! -name .env -exec chmod 640 {} +
 # Install systemd service
 log_info "Installing systemd service..."
 cp "$SCRIPT_DIR/contrib/${SERVICE_NAME}.service" /etc/systemd/system/${SERVICE_NAME}.service
+
+# Optional print-safe nightly auto-update timer (explicitly opt-in via --auto-update)
+if [[ $AUTO_UPDATE -eq 1 ]]; then
+    log_info "Installing nightly print-safe auto-update timer..."
+    install -m 0755 "$SCRIPT_DIR/contrib/${SERVICE_NAME}-update.sh" /usr/local/sbin/${SERVICE_NAME}-update
+    cp "$SCRIPT_DIR/contrib/${SERVICE_NAME}-update.service" /etc/systemd/system/${SERVICE_NAME}-update.service
+    cp "$SCRIPT_DIR/contrib/${SERVICE_NAME}-update.timer" /etc/systemd/system/${SERVICE_NAME}-update.timer
+    if [[ ! -f "/etc/default/${SERVICE_NAME}-update" ]]; then
+        cat > "/etc/default/${SERVICE_NAME}-update" << EOF
+# Configuration for ${SERVICE_NAME}-update.timer (print-safe nightly updates)
+UPDATE_MODE=systemd
+SOURCE_DIR=${SCRIPT_DIR}
+SERVICE_NAME=${SERVICE_NAME}
+SERVICE_URL=http://127.0.0.1:${SERVICE_PORT}
+BRANCH=main
+EOF
+        chmod 644 "/etc/default/${SERVICE_NAME}-update"
+    fi
+fi
+
 systemctl daemon-reload
 
 # Enable and (re)start service
 log_info "Enabling and restarting service..."
 systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
+
+if [[ $AUTO_UPDATE -eq 1 ]]; then
+    systemctl enable --now "${SERVICE_NAME}-update.timer"
+    log_info "✓ Nightly print-safe auto-update timer enabled (${SERVICE_NAME}-update.timer)"
+fi
 
 # Check status
 sleep 2

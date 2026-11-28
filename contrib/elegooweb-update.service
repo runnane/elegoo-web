@@ -1,0 +1,11 @@
+[Unit]
+Description=Print-safe automatic update for Elegoo Web
+After=network-online.target elegooweb.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/elegooweb-update
+ExecStart=/usr/local/sbin/elegooweb-update
+StandardOutput=journal
+StandardError=journal

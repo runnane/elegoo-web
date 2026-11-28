@@ -37,12 +37,25 @@ if systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then
     systemctl disable "$SERVICE_NAME"
 fi
 
+# Remove optional auto-update timer/service if installed
+if systemctl is-active --quiet "${SERVICE_NAME}-update.timer" 2>/dev/null; then
+    log_info "Stopping ${SERVICE_NAME}-update.timer..."
+    systemctl stop "${SERVICE_NAME}-update.timer"
+fi
+if systemctl is-enabled --quiet "${SERVICE_NAME}-update.timer" 2>/dev/null; then
+    log_info "Disabling ${SERVICE_NAME}-update.timer..."
+    systemctl disable "${SERVICE_NAME}-update.timer"
+fi
+rm -f "/etc/systemd/system/${SERVICE_NAME}-update.timer" \
+      "/etc/systemd/system/${SERVICE_NAME}-update.service" \
+      "/usr/local/sbin/${SERVICE_NAME}-update"
+
 # Remove service file
 if [[ -f "/etc/systemd/system/$SERVICE_NAME.service" ]]; then
     log_info "Removing systemd service file..."
     rm "/etc/systemd/system/$SERVICE_NAME.service"
-    systemctl daemon-reload
 fi
+systemctl daemon-reload
 
 # Ask about removing files
 read -p "Remove installation directory ($INSTALL_DIR)? [y/N] " -n 1 -r

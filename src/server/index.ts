@@ -24,6 +24,7 @@ import { StatePersistence } from './state-persistence.js';
 import { AIMonitor, type AIAlert } from './ai-monitor.js';
 import { PrintReportCollector } from './print-report-collector.js';
 import { getBuildInfo } from './build-info.js';
+import { UpdateChecker } from './update-check.js';
 import { applyCors, corsHeaders } from './cors.js';
 import { initLogger, getLogger } from './logger.js';
 import { connectionPresetsPath, initDataPaths, printQueueFile } from './data-paths.js';
@@ -164,6 +165,12 @@ const presetsDeps: PresetsRouteDeps = {
   },
 };
 
+const updateChecker = new UpdateChecker({
+  enabled: config.updateCheckEnabled,
+  repo: config.updateCheckRepo,
+  intervalHours: config.updateCheckIntervalHours,
+});
+
 // --- HTTP Server ---
 const restHandler = createRestRouter(
   store,
@@ -173,6 +180,7 @@ const restHandler = createRestRouter(
   bridge,
   (req, res) => handlePresetsRequest(req, res, presetsDeps),
   printQueue,
+  updateChecker,
 );
 const octoPrintHandler = createOctoPrintRouter(store, bridge, config);
 const moonrakerHandler = createMoonrakerRouter(store, bridge, config);

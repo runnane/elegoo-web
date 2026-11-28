@@ -26,7 +26,12 @@ export const REST_ROUTES: readonly ApiRoute[] = [
   r(
     'GET',
     '/api/health',
-    'Service health check (MQTT status, camera state with its reason, deployed build)',
+    'Service health check (MQTT status, active job flag, camera state with its reason, deployed build)',
+  ),
+  r(
+    'GET',
+    '/api/update',
+    'Read-only update availability status (opt-in via UPDATE_CHECK_ENABLED; ?refresh=1)',
   ),
   r('GET', '/api/status', 'Full printer state (attributes, status, canvas, files)'),
   r('GET', '/api/snapshot', 'JPEG camera snapshot'),
