@@ -4,7 +4,30 @@
  * response" after three ~75 s waits on a printer that will not serve files mid-print.
  */
 import { describe, expect, it } from 'vitest';
-import { BODY_STALL_MESSAGE, decideDownloadAttempt } from '../ui/download-attempt';
+import {
+  AFTER_PRINT_SUFFIX,
+  BODY_STALL_MESSAGE,
+  decideDownloadAttempt,
+} from '../ui/download-attempt';
+
+describe('decideDownloadAttempt: printer busy (ELEG-203)', () => {
+  it('turns a 409 into "load after the print" with the service reason, not an error', () => {
+    const body = JSON.stringify({
+      error: 'The printer does not serve files while a print is running.',
+    });
+    expect(decideDownloadAttempt({ kind: 'status', status: 409, body }, 1, 3)).toEqual({
+      action: 'afterPrint',
+      message: `The printer does not serve files while a print is running. ${AFTER_PRINT_SUFFIX}`,
+    });
+  });
+
+  it('still explains a 409 whose body has no error field', () => {
+    expect(decideDownloadAttempt({ kind: 'status', status: 409, body: null }, 1, 3)).toEqual({
+      action: 'afterPrint',
+      message: `The printer does not serve files while a print is running. ${AFTER_PRINT_SUFFIX}`,
+    });
+  });
+});
 
 describe('decideDownloadAttempt (ELEG-200)', () => {
   it('fails at once on a non-ok response and shows the service message', () => {

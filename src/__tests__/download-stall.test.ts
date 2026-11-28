@@ -10,7 +10,13 @@ import type { AddressInfo } from 'net';
 import { mkdtemp, readdir, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { handleFileDownload, PRINTER_CLOSED_DOWNLOAD_MESSAGE } from '../server/rest-api.js';
+import {
+  downloadBusyReason,
+  handleFileDownload,
+  PRINTER_BUSY_DOWNLOAD_MESSAGE,
+  PRINTER_CLOSED_DOWNLOAD_MESSAGE,
+} from '../server/rest-api.js';
+import type { PrinterStatus } from '../types.js';
 import { gcodeCacheDir, initDataPaths, resetDataPathsForTest } from '../server/data-paths.js';
 import type { ServiceConfig } from '../server/config.js';
 
@@ -41,12 +47,17 @@ function fakePrinter(stall: boolean): Server {
 }
 
 /** The service side: a plain server routing straight into handleFileDownload. */
-async function startProxy(upstreamPort: number, timeoutMs: number): Promise<number> {
+async function startProxy(
+  upstreamPort: number,
+  timeoutMs: number,
+  busyReason: string | null = null,
+): Promise<number> {
   return listen(
     createServer((_req, res) => {
       void handleFileDownload(res, 'a.gcode', 'a.gcode', 'local', true, config, {
         port: upstreamPort,
         timeoutMs,
+        busyReason,
       });
     }),
   );
@@ -191,5 +202,71 @@ describe('printer download proxy, upstream errors before any response (ELEG-200)
 
     expect(out.status).toBe(502);
     expect(JSON.parse(out.body)).toEqual({ error: 'Failed to connect to printer' });
+  });
+});
+
+/**
+ * ELEG-203: mid-print the printer will not serve a file, so an uncached download is
+ * refused at once instead of the card saying "Downloading gcode…" for ~75 s.
+ */
+describe('printer download proxy while printing (ELEG-203)', () => {
+  /** Fake printer that counts every request it receives. */
+  function countingPrinter(): { server: Server; hits: () => number } {
+    let n = 0;
+    const server = createServer((_req, res) => {
+      n++;
+      res.writeHead(200, { 'Content-Length': '9' });
+      res.end('G1 X0 Y0\n');
+    });
+    return { server, hits: () => n };
+  }
+
+  it('refuses an uncached file at once with 409 and never asks the printer', async () => {
+    const printer = countingPrinter();
+    const upstream = await listen(printer.server);
+    const proxy = await startProxy(upstream, 2000, PRINTER_BUSY_DOWNLOAD_MESSAGE);
+
+    const out = await fetchVia(proxy);
+
+    expect(out.status).toBe(409);
+    expect(JSON.parse(out.body)).toEqual({ error: PRINTER_BUSY_DOWNLOAD_MESSAGE });
+    expect(printer.hits()).toBe(0);
+  });
+
+  it('still serves a cached file while printing', async () => {
+    const printer = countingPrinter();
+    const upstream = await listen(printer.server);
+    // Fill the cache while idle, then ask again "while printing".
+    const idle = await startProxy(upstream, 2000);
+    expect((await fetchVia(idle)).complete).toBe(true);
+    for (let i = 0; i < 80; i++) {
+      const files = await readdir(gcodeCacheDir());
+      if (files.length === 1 && files[0].endsWith('.gcode')) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const busy = await startProxy(upstream, 2000, PRINTER_BUSY_DOWNLOAD_MESSAGE);
+
+    const out = await fetchVia(busy);
+
+    expect(out.status).toBe(200);
+    expect(out.body).toBe('G1 X0 Y0\n');
+    expect(printer.hits()).toBe(1);
+  });
+});
+
+describe('downloadBusyReason (ELEG-203)', () => {
+  const st = (status: number | undefined, sub_status = 0) =>
+    (status === undefined ? {} : { machine_status: { status, sub_status } }) as PrinterStatus;
+
+  it('refuses while printing (status 2, the measured case)', () => {
+    expect(downloadBusyReason(st(2, 2075))).toBe(PRINTER_BUSY_DOWNLOAD_MESSAGE);
+  });
+
+  it('lets paused (unmeasured), idle and unknown status through', () => {
+    expect(downloadBusyReason(st(2, 2502))).toBeNull();
+    expect(downloadBusyReason(st(2, 2505))).toBeNull();
+    expect(downloadBusyReason(st(1))).toBeNull();
+    expect(downloadBusyReason(st(undefined))).toBeNull();
+    expect(downloadBusyReason(null)).toBeNull();
   });
 });

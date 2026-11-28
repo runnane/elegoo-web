@@ -44,6 +44,11 @@ let followMode = localStorage.getItem('gcode-follow') !== 'false';
 let singleLayerMode = localStorage.getItem('gcode-single-layer') !== 'false';
 /** Track last known printer file so we auto-load when print starts */
 let lastPrinterFile = '';
+/**
+ * A file the service refused because the printer was printing (ELEG-203). Loaded once
+ * the print ends, which is what the card promised the user.
+ */
+let pendingAfterPrint: { filename: string; source: string } | null = null;
 
 /** Nozzle indicator mesh */
 let nozzleMesh: Object3D | null = null;
@@ -184,6 +189,11 @@ export function renderGcodePreview(state: PrinterState): void {
   // When print stops, keep the preview but reset tracking
   if (!isPrinting && lastPrinterFile) {
     lastPrinterFile = '';
+    if (pendingAfterPrint) {
+      const { filename: pending, source } = pendingAfterPrint;
+      pendingAfterPrint = null;
+      setTimeout(() => loadGcode(pending, source), 3000);
+    }
   }
 
   updateInfo(state);
@@ -271,6 +281,8 @@ function finishLoad(p: GCodePreview, filename: string, label: string): void {
   p.sceneManager.controls.addEventListener('change', onOrbitChange);
 
   loadedFile = filename;
+  // Whatever is on screen now was chosen after the refusal; do not replace it later.
+  pendingAfterPrint = null;
 
   // Set layer slider range
   const totalLayers = p.countLayers;
@@ -294,6 +306,7 @@ export async function loadGcode(filename: string, source = 'local'): Promise<voi
 
   try {
     loading = true;
+    pendingAfterPrint = null;
     if (loadBtn) loadBtn.disabled = true;
     if (statusEl) statusEl.textContent = 'Downloading gcode…';
 
@@ -316,6 +329,12 @@ export async function loadGcode(filename: string, source = 'local'): Promise<voi
       // the service's bound on the printer, so its message is shown as is (ELEG-200).
       const decision = decideDownloadAttempt(attempt, attemptNo, MAX_ATTEMPTS);
       if (decision.action === 'fail') throw new Error(decision.message);
+      if (decision.action === 'afterPrint') {
+        // Not an error: the printer does not serve files mid-print (ELEG-203).
+        pendingAfterPrint = { filename, source };
+        if (statusEl) statusEl.textContent = decision.message;
+        return;
+      }
       if (decision.action === 'done') {
         gcode = decision.text;
       } else {

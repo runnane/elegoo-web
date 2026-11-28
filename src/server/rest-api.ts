@@ -47,9 +47,10 @@ import {
   SUB_STATUS_NAMES,
   SPEED_MODE_NAMES,
   EXCEPTION_NAMES,
+  isPaused,
   mqttPhaseMessage,
 } from '../types.js';
-import type { CameraHealth, FanInfo } from '../types.js';
+import type { CameraHealth, FanInfo, PrinterStatus } from '../types.js';
 import {
   CameraEvidence,
   type CameraHealthInput,
@@ -147,10 +148,31 @@ async function evictOldCache(): Promise<void> {
   }
 }
 
-/** Upstream port and idle timeout of the printer download; injectable for tests. */
+/**
+ * Upstream port and idle timeout of the printer download (injectable for tests), and
+ * `busyReason`: when set, a file that is not in the cache is refused at once with a
+ * 409 carrying this message, instead of asking a printer that will not answer.
+ */
 export interface DownloadUpstreamOptions {
   port?: number;
   timeoutMs?: number;
+  busyReason?: string | null;
+}
+
+export const PRINTER_BUSY_DOWNLOAD_MESSAGE =
+  'The printer does not serve files while a print is running. Try again when the print has finished.';
+
+/**
+ * Why a download would be refused right now, or null to go ahead (ELEG-203). Only a
+ * running, unpaused print: that is the case ELEG-136 measured (no answer, closed at
+ * ~75 s, for any file). Paused is unmeasured, so it still gets the bounded attempt, and
+ * a null status (before the first report) fails open.
+ */
+export function downloadBusyReason(status: PrinterStatus | null | undefined): string | null {
+  const ms = status?.machine_status;
+  if (ms?.status !== 2) return null;
+  if (isPaused(ms.status, ms.sub_status)) return null;
+  return PRINTER_BUSY_DOWNLOAD_MESSAGE;
 }
 
 const PRINTER_DOWNLOAD_TIMEOUT_MS = 120_000;
@@ -206,6 +228,15 @@ export async function handleFileDownload(
     } catch {
       /* cache miss, fall through to printer */
     }
+  }
+
+  // Not cached, and the printer will not serve it right now: say so at once rather
+  // than holding a connection open for ~75 s that cannot succeed (ELEG-203).
+  if (upstream.busyReason) {
+    log.info(`Download proxy: ${fileName} not cached and the printer is printing, refusing`);
+    res.writeHead(409, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: upstream.busyReason }));
+    return;
   }
 
   const pathMap: Record<string, string> = {
@@ -1545,7 +1576,9 @@ export function createRestRouter(
       const baseName = fileName.split('/').pop() || 'file';
 
       // Try cache first, then fall through to printer proxy
-      void handleFileDownload(res, fileName, baseName, source, isGcode, config);
+      void handleFileDownload(res, fileName, baseName, source, isGcode, config, {
+        busyReason: downloadBusyReason(store.status),
+      });
       return;
     }
 
