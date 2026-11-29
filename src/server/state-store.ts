@@ -234,6 +234,8 @@ export class StateStore extends EventEmitter {
   private lastProgressNotified = -1;
   private lastExceptions: number[] = [];
   private totalLayers = 0;
+  /** In-flight 1046 requests: request id -> the filename asked about (ELEG-214). */
+  private fileDetailRequests = new Map<number, string>();
   private pendingPrintStartTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPrintStartRetries = 0;
   /** Baseline is ready only after the first full status (method 1002) is processed */
@@ -286,6 +288,7 @@ export class StateStore extends EventEmitter {
     // Feeds the raw log, every `/ws` client and `/api/debug/capture`, so the auth token is
     // redacted here, once, before any of them sees it (ELEG-186).
     bridge.on('raw', (direction: string, topic: string, data: unknown) => {
+      if (direction === 'sent') this.noteFileDetailRequest(data);
       const entry = {
         direction,
         topic,
@@ -566,6 +569,7 @@ export class StateStore extends EventEmitter {
     this.thumbnail = null;
     this.thumbnailFailed = false;
     this.fileTotalLayers = null;
+    this.fileDetailRequests.clear();
     this.timelapseList = [];
     this.timelapseUrl = null;
     this.zones = { current: 'outside', previous: 'outside', enteredAt: 0, history: [] };
@@ -628,6 +632,30 @@ export class StateStore extends EventEmitter {
     this.eventLog = [];
   }
 
+  /** Remember which file each 1046 request asked about, keyed by request id (ELEG-214). */
+  private noteFileDetailRequest(msg: unknown): void {
+    if (!msg || typeof msg !== 'object') return;
+    const m = msg as { id?: unknown; method?: unknown; params?: { filename?: unknown } };
+    if (Number(m.method) !== 1046 || typeof m.id !== 'number') return;
+    const filename = m.params?.filename;
+    if (typeof filename !== 'string') return;
+    this.fileDetailRequests.set(m.id, filename);
+    if (this.fileDetailRequests.size > 50) {
+      const oldest = this.fileDetailRequests.keys().next().value;
+      if (oldest !== undefined) this.fileDetailRequests.delete(oldest);
+    }
+  }
+
+  /** True when this 1046 reply answers a request for the file now being printed. */
+  private takeActiveFileDetail(id: unknown): boolean {
+    if (typeof id !== 'number') return false;
+    const requested = this.fileDetailRequests.get(id);
+    if (requested === undefined) return false;
+    this.fileDetailRequests.delete(id);
+    const active = this.status?.print_status?.filename;
+    return !!active && requested === active;
+  }
+
   private handleResponse(method: number, data: Record<string, unknown>): void {
     const result = data.result as Record<string, unknown> | undefined;
     if (!result) return;
@@ -672,6 +700,10 @@ export class StateStore extends EventEmitter {
         break;
       }
       case 1046: {
+        // A 1046 reply is not tied to the active print: a browser asks for any file it opens
+        // in the print dialog. Apply it only when the request (matched by id, since the
+        // reply carries no filename) named the file being printed (ELEG-214).
+        if (!this.takeActiveFileDetail(data.id)) break;
         const layers = (result.TotalLayers ?? result.layer ?? result.total_layer) as
           | number
           | undefined;
