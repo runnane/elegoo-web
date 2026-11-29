@@ -114,9 +114,12 @@ by `ws-client.ts`. Both are worth knowing about only because their names still r
 plausible in older notes.
 
 `gcode-preview.ts` and `canvas.ts` are the heavy ones (Three.js). Gcode is fetched
-through the service, which pre-caches a file when a print starts
-(`precacheGcode`) — the printer's own HTTP server is slow while printing, and that
-cache is why the preview loads at all mid-print.
+through the service's gcode cache. The printer does not serve `/download` at all while
+printing (ELEG-136), so `src/server/gcode-precache.ts` fills the cache while it is idle
+(ELEG-201): each local-root 1044 listing — the service asks for one whenever the printer
+enters idle — queues the newest uncached `.gcode` files, downloaded one at a time and
+only while `machine_status` is 1. A print-start precache remains as a fallback but is
+skipped while printing. That cache is why the preview loads at all mid-print.
 
 ## Optional subsystems
 
