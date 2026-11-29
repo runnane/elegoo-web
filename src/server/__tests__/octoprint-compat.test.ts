@@ -250,7 +250,7 @@ function bodyReq(url: string, method: string, body: string): IncomingMessage {
   return req;
 }
 
-describe('createOctoPrintRouter — POST /api/job start sends 1020 with the printer-recognised USB spelling (ELEG-225)', () => {
+describe('createOctoPrintRouter — POST /api/job start picks storage_media per file (ELEG-227)', () => {
   function captureBridge(): { bridge: MqttBridge; sent: Array<[number, unknown]> } {
     const sent: Array<[number, unknown]> = [];
     const bridge = {
@@ -262,16 +262,38 @@ describe('createOctoPrintRouter — POST /api/job start sends 1020 with the prin
     return { bridge, sent };
   }
 
-  it("start with a filename: storage_media is 'u-disk' (ELEG-222 measured 'udisk' unrecognised)", async () => {
+  const START = '{"command":"start","filename":"part.gcode"}';
+  const onLocal = async (name: string) => ({ storage: 'local', path: name });
+  const onUsb = async (name: string) => ({ storage: 'u-disk', path: name });
+  const broken = async (): Promise<{ storage: string; path: string }> => {
+    throw new Error('resolver down');
+  };
+
+  async function start(resolver: Parameters<typeof createOctoPrintRouter>[3]) {
     const { bridge, sent } = captureBridge();
-    const router = createOctoPrintRouter(makeStore(), bridge, stubConfig());
+    const router = createOctoPrintRouter(makeStore(), bridge, stubConfig(), resolver);
     const { res, status } = fakeRes();
-    router(
-      bodyReq('/octoprint/api/job', 'POST', '{"command":"start","filename":"part.gcode"}'),
-      res,
-    );
+    router(bodyReq('/octoprint/api/job', 'POST', START), res);
     await vi.waitFor(() => expect(status()).toBe(204));
-    expect(sent).toEqual([[1020, { filename: 'part.gcode', storage_media: 'u-disk' }]]);
+    return sent;
+  }
+
+  it("start of a local file: storage_media is 'local'", async () => {
+    expect(await start(onLocal)).toEqual([
+      [1020, { filename: 'part.gcode', storage_media: 'local' }],
+    ]);
+  });
+
+  it("start of a USB file: 'u-disk' with a leading slash", async () => {
+    expect(await start(onUsb)).toEqual([
+      [1020, { filename: '/part.gcode', storage_media: 'u-disk' }],
+    ]);
+  });
+
+  it("start with a failing resolver: 'local'", async () => {
+    expect(await start(broken)).toEqual([
+      [1020, { filename: 'part.gcode', storage_media: 'local' }],
+    ]);
   });
 
   it('control: pause carries no storage_media, and a start without a filename sends nothing', async () => {

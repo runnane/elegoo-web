@@ -24,7 +24,8 @@ import {
 } from './compat-auth.js';
 import { authorize, extractKey } from './write-auth.js';
 import { printBusyRefusal, printBusyRefusalAll } from './print-guard.js';
-import { USB_STORAGE } from './gcode-location.js';
+import { type LocationResolver, startPrintParams } from './gcode-location.js';
+import { resolveGcodeLocation } from './rest-api.js';
 import {
   homeCommand,
   moveCommands,
@@ -151,6 +152,7 @@ export function createOctoPrintRouter(
   store: StateStore,
   bridge: MqttBridge,
   config: ServiceConfig,
+  resolveLocation: LocationResolver = (name) => resolveGcodeLocation(name, config),
 ): (req: IncomingMessage, res: ServerResponse) => boolean {
   /**
    * Returns true if the request was handled, false otherwise.
@@ -396,16 +398,13 @@ export function createOctoPrintRouter(
     // --- POST /api/job (start/cancel/pause/resume) ---
     if (path === '/api/job' && method === 'POST') {
       readBody(req)
-        .then((body) => {
+        .then(async (body) => {
           const cmd = JSON.parse(body);
           switch (cmd.command) {
             case 'start':
               // OctoPrint start requires a file already selected — we support filename
               if (cmd.filename) {
-                bridge.sendCommand(1020, {
-                  filename: cmd.filename,
-                  storage_media: USB_STORAGE,
-                });
+                bridge.sendCommand(1020, await startPrintParams(cmd.filename, resolveLocation));
               }
               break;
             case 'cancel':

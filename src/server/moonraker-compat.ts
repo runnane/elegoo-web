@@ -21,7 +21,8 @@ import { authorize, extractKey } from './write-auth.js';
 import { printBusyRefusalAll } from './print-guard.js';
 import { translateGcode } from './printer-commands.js';
 import { isMoonrakerHttpWrite, MOONRAKER_UNAUTHORIZED } from './moonraker-auth.js';
-import { USB_STORAGE } from './gcode-location.js';
+import { type LocationResolver, startPrintParams } from './gcode-location.js';
+import { resolveGcodeLocation } from './rest-api.js';
 import { loadavg, freemem } from 'os';
 
 const _log = getLogger('Moonraker');
@@ -260,6 +261,7 @@ export function createMoonrakerRouter(
   store: StateStore,
   bridge: MqttBridge,
   config: ServiceConfig,
+  resolveLocation: LocationResolver = (name) => resolveGcodeLocation(name, config),
 ): (req: IncomingMessage, res: ServerResponse) => boolean {
   /**
    * Returns true if the request was handled, false otherwise.
@@ -383,13 +385,10 @@ export function createMoonrakerRouter(
       const filename = query.filename;
       if (!filename) {
         readBody(req)
-          .then((body) => {
+          .then(async (body) => {
             const parsed = JSON.parse(body);
             if (parsed.filename) {
-              bridge.sendCommand(1020, {
-                filename: parsed.filename,
-                storage_media: USB_STORAGE,
-              });
+              bridge.sendCommand(1020, await startPrintParams(parsed.filename, resolveLocation));
               json(res, 'ok');
             } else {
               errorResponse(res, 'filename required');
@@ -397,8 +396,13 @@ export function createMoonrakerRouter(
           })
           .catch(() => errorResponse(res, 'Invalid JSON'));
       } else {
-        bridge.sendCommand(1020, { filename, storage_media: USB_STORAGE });
-        json(res, 'ok');
+        startPrintParams(filename, resolveLocation).then(
+          (params) => {
+            bridge.sendCommand(1020, params);
+            json(res, 'ok');
+          },
+          () => errorResponse(res, 'Start failed', 500),
+        );
       }
       return true;
     }
