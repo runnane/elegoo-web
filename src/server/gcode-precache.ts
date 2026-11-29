@@ -18,6 +18,7 @@
  */
 
 import type { FileEntry, PrinterStatus } from '../types.js';
+import { stampOf, stampToken } from './gcode-freshness.js';
 import { downloadBusyReason } from './rest-api.js';
 
 /** machine_status 1. Not "not printing": 11 is a file transfer, 9 a firmware update. */
@@ -99,8 +100,16 @@ interface QueueItem {
 export interface GcodePrecacherDeps {
   /** The printer's current status (`store.status`). */
   status: () => PrinterStatus | null | undefined;
-  /** Whether a file is already cached for the active printer. */
+  /**
+   * Whether a file is already cached for the active printer, **and current**: a cached copy
+   * the latest listing reports a different version of is not cached (ELEG-207).
+   */
   isCached: (fileName: string) => Promise<boolean>;
+  /**
+   * A local-root listing arrived, before any `isCached` call it triggers — so the cache can
+   * judge freshness against it (ELEG-207, `gcode-freshness.ts` `recordListing`).
+   */
+  onListing?: (files: readonly FileEntry[]) => void;
   /** Download one file into the cache. Never called while another is in flight. */
   download: (fileName: string) => Promise<{ ok: boolean }>;
   /** Ask the printer for a listing of its local root (a 1044 read). */
@@ -118,7 +127,14 @@ export interface GcodePrecacherDeps {
 
 export class GcodePrecacher {
   private queue: QueueItem[] = [];
-  private readonly attempted = new Set<string>();
+  /**
+   * Names attempted since the last reset, each with the listing version it was attempted
+   * at. A listing reporting a different version forgets the attempt (ELEG-207): a re-sliced
+   * file under the same name is new work, not a retry.
+   */
+  private readonly attempted = new Map<string, string>();
+  /** The version token of each name in the latest listing. */
+  private readonly listedVersions = new Map<string, string>();
   private readonly pendingLists: number[] = [];
   /** Ids of our own listings, kept after the reply for `owns` (ELEG-204). */
   private readonly ownedLists: number[] = [];
@@ -199,6 +215,14 @@ export class GcodePrecacher {
   /** A local-root listing: replan the queue from it and start if idle. */
   async onFileList(files: readonly FileEntry[]): Promise<void> {
     const gen = this.generation;
+    this.deps.onListing?.(files);
+    for (const f of files) {
+      if (!f || typeof f.filename !== 'string') continue;
+      const token = stampToken(stampOf(f));
+      this.listedVersions.set(f.filename, token);
+      const was = this.attempted.get(f.filename);
+      if (was !== undefined && was !== token) this.attempted.delete(f.filename);
+    }
     const candidates = newestGcode(files, this.deps.max);
     const cached = new Set<string>();
     for (const name of candidates) {
@@ -206,7 +230,7 @@ export class GcodePrecacher {
     }
     if (gen !== this.generation) return; // the printer was switched meanwhile
     this.latestTop = candidates;
-    const plan = planPrecache(files, cached, this.attempted, this.deps.max);
+    const plan = planPrecache(files, cached, new Set(this.attempted.keys()), this.deps.max);
     // A fallback request survives a replan; idle items are replaced by the new plan.
     const fallbacks = this.queue.filter((q) => q.fallback && !plan.includes(q.name));
     this.queue = [...fallbacks, ...plan.map((name) => ({ name, fallback: false }))];
@@ -241,6 +265,7 @@ export class GcodePrecacher {
     this.generation++;
     this.queue = [];
     this.attempted.clear();
+    this.listedVersions.clear();
     this.pendingLists.length = 0;
     this.ownedLists.length = 0;
     this.latestTop = [];
@@ -269,15 +294,24 @@ export class GcodePrecacher {
         this.queue.shift();
         // A listing that arrived mid-download re-queued the name then in flight; if that
         // download has since failed for good, do not retry it at once.
-        if (!item.fallback && this.attempted.has(item.name)) continue;
+        // Only an attempt at the version now listed counts: a listing that reported a new
+        // version mid-download of the old one re-queued it, and that is new work (ELEG-207).
+        const triedAt = this.attempted.get(item.name);
+        if (
+          !item.fallback &&
+          triedAt !== undefined &&
+          triedAt === this.listedVersions.get(item.name)
+        )
+          continue;
         if (await this.deps.isCached(item.name)) continue;
         const gen = this.generation;
+        const version = this.listedVersions.get(item.name) ?? '';
         const result = await this.deps.download(item.name).catch(() => ({ ok: false }));
         if (result.ok) downloaded = true;
         // A failure because a print started mid-download is not the file's fault: leave it
         // unattempted so the next listing replans it. Any other outcome is final until reset.
         if (gen === this.generation && (result.ok || this.mayStart(item))) {
-          this.attempted.add(item.name);
+          this.attempted.set(item.name, version);
         }
       }
       if (downloaded && this.deps.restamp && this.latestTop.length > 0) {
