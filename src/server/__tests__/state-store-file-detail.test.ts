@@ -59,6 +59,80 @@ function startPrint(s: StateStore, filename: string): void {
   expect(s.status?.print_status?.filename).toBe(filename);
 }
 
+/** A bridge that behaves like the real one: sendCommand emits the `raw` sent event and returns the id. */
+function makeRecordingStore(
+  resolve: ((name: string) => Promise<{ storage: string; path: string }>) | null,
+): { s: StateStore; sent: Array<{ id: number; params: Record<string, unknown> }> } {
+  const sent: Array<{ id: number; params: Record<string, unknown> }> = [];
+  let nextId = 100;
+  bridge = new EventEmitter();
+  Object.assign(bridge, {
+    sendCommand: (method: number, params: Record<string, unknown>) => {
+      const id = nextId++;
+      if (method === 1046) sent.push({ id, params });
+      bridge.emit('raw', 'sent', 'elegoo/TESTSN/client/api_request', { id, method, params });
+      return id;
+    },
+  });
+  store = new StateStore(bridge as unknown as MqttBridge, 25);
+  store.resolveActiveLocation = resolve;
+  return { s: store, sent };
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+describe('the service 1046 for the active print asks the storage the file is on (ELEG-224)', () => {
+  it('sends storage_media u-disk for a USB print, and the reply still sets fileTotalLayers', async () => {
+    const { s, sent } = makeRecordingStore(async (name) => ({ storage: 'u-disk', path: name }));
+    startPrint(s, 'benchy.gcode');
+    await flush();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].params).toEqual({ storage_media: 'u-disk', filename: 'benchy.gcode' });
+    reply1046(sent[0].id, 240);
+    expect(s.fileTotalLayers).toBe(240);
+  });
+
+  it('still matches the active file when the resolved path gains a folder', async () => {
+    const { s, sent } = makeRecordingStore(async (name) => ({
+      storage: 'u-disk',
+      path: `models/${name}`,
+    }));
+    startPrint(s, 'benchy.gcode');
+    await flush();
+    expect(sent[0].params).toEqual({ storage_media: 'u-disk', filename: 'models/benchy.gcode' });
+    reply1046(sent[0].id, 240);
+    expect(s.fileTotalLayers).toBe(240);
+  });
+
+  it('control: a file that resolves to local at its own name sends the old bare request', async () => {
+    const { s, sent } = makeRecordingStore(async (name) => ({ storage: 'local', path: name }));
+    startPrint(s, 'benchy.gcode');
+    await flush();
+    expect(sent[0].params).toEqual({ filename: 'benchy.gcode' });
+  });
+
+  it('control: no resolver sends the old bare request', () => {
+    const { s, sent } = makeRecordingStore(null);
+    startPrint(s, 'benchy.gcode');
+    expect(sent[0].params).toEqual({ filename: 'benchy.gcode' });
+  });
+
+  it('control: a resolver that fails sends the old bare request', async () => {
+    const { s, sent } = makeRecordingStore(() => Promise.reject(new Error('no listing')));
+    startPrint(s, 'benchy.gcode');
+    await flush();
+    expect(sent[0].params).toEqual({ filename: 'benchy.gcode' });
+  });
+
+  it('sends nothing when the print changed while the resolver was answering', async () => {
+    const { s, sent } = makeRecordingStore(async (name) => ({ storage: 'u-disk', path: name }));
+    startPrint(s, 'benchy.gcode');
+    bridge.emit('response', 1002, printingStatus('next.gcode', 50));
+    await flush();
+    expect(sent.map((r) => r.params.filename)).not.toContain('benchy.gcode');
+  });
+});
+
 describe('1046 file-detail replies and the live print total', () => {
   it('applies the reply to the file being printed', () => {
     const s = makeStore();

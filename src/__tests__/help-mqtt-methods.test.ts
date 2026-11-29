@@ -156,7 +156,7 @@ const PROOFS: Proof[] = [
     method: 1046,
     name: 'Get File Detail',
     file: 'server/state-store.ts',
-    pattern: /sendCommand\(1046, \{ filename:/,
+    pattern: /sendCommand\(1046, params\)/,
   },
   {
     method: 1047,

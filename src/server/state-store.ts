@@ -244,6 +244,12 @@ export class StateStore extends EventEmitter {
   private lastAutoReportId: number | null = null;
   /** Periodic full-status poll timer (active during printing) */
   private statusPollTimer: ReturnType<typeof setInterval> | null = null;
+  /**
+   * Where the active print's file is (ELEG-224). Injected by `index.ts` from ELEG-206's
+   * resolver, because `rest-api.ts` imports this module and importing it back is a cycle.
+   */
+  resolveActiveLocation: ((fileName: string) => Promise<{ storage: string; path: string }>) | null =
+    null;
 
   constructor(
     private bridge: MqttBridge,
@@ -646,6 +652,48 @@ export class StateStore extends EventEmitter {
     }
   }
 
+  /**
+   * Ask the printer for the active print's file detail (1046), on the storage the file is on
+   * (ELEG-224). The status names the file and not its storage, so the injected resolver
+   * (ELEG-206, wired in `index.ts`) says where it is. Without a resolver, on a failure, or
+   * when the file resolves to the local root under its own name, the request is the bare
+   * one it always was.
+   *
+   * The request is recorded against the status's own filename, not the resolved path, so
+   * ELEG-214's active-file comparison still matches when the path gains a folder.
+   */
+  private requestActiveFileDetail(filename: string): void {
+    const send = (params: Record<string, unknown>): void => {
+      const id = this.bridge.sendCommand(1046, params);
+      if (typeof id === 'number') this.fileDetailRequests.set(id, filename);
+    };
+    const resolve = this.resolveActiveLocation;
+    if (!resolve) {
+      send({ filename });
+      return;
+    }
+    const stillActive = () => this.status?.print_status?.filename === filename;
+    resolve(filename).then(
+      (loc) => {
+        // The print changed while the resolver was answering: do not ask about a stale file.
+        if (!stillActive()) return;
+        const bare = filename.replace(/^\/+/, '');
+        if (loc.storage === 'local' && loc.path === bare) {
+          send({ filename });
+        } else {
+          // Keep the status's own spelling when the resolved path names the same file.
+          send({
+            storage_media: loc.storage,
+            filename: loc.path === bare ? filename : loc.path,
+          });
+        }
+      },
+      () => {
+        if (stillActive()) send({ filename });
+      },
+    );
+  }
+
   /** True when this 1046 reply answers a request for the file now being printed. */
   private takeActiveFileDetail(id: unknown): boolean {
     if (typeof id !== 'number') return false;
@@ -790,9 +838,7 @@ export class StateStore extends EventEmitter {
       this.lastProgressNotified =
         Math.floor(progress / this.progressInterval) * this.progressInterval;
       this.totalLayers = ps?.total_layer ?? 0;
-      if (ps?.filename) {
-        this.bridge.sendCommand(1046, { filename: ps.filename });
-      }
+      if (ps?.filename) this.requestActiveFileDetail(ps.filename);
       // Only reset layer data if it looks stale (last tracked layer is ahead of
       // current, or no data at all). If we're resuming the same print after a
       // restart, keep the accumulated data and just fix the timing baseline so
@@ -937,9 +983,7 @@ export class StateStore extends EventEmitter {
       this.aiChartData = [];
       this._lastExtruderE = 0;
       this._lastExtruderSampleTime = 0;
-      if (ps?.filename) {
-        this.bridge.sendCommand(1046, { filename: ps.filename });
-      }
+      if (ps?.filename) this.requestActiveFileDetail(ps.filename);
       this.emitPrintStarted();
     }
 
