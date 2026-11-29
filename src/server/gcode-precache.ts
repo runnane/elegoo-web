@@ -74,8 +74,9 @@ export interface ListingTarget {
  * with `dir` into the same path the browser downloads (`joinListedPath`), which is the key.
  *
  * The storage must be spelled exactly `local` or `u-disk`, the protocol reference's and the
- * browser's spelling. The bridge's connect-time listing says `udisk`; what the printer
- * answers to that spelling is unmeasured, so its reply is not trusted as the USB drive's.
+ * browser's spelling. `udisk` is not accepted: measured 2026-11-29 (ELEG-222), the printer
+ * does not list the USB drive for it (an ok reply with no file_list), so a reply to that
+ * spelling is never trusted as the USB drive's. (The bridge no longer sends one at connect.)
  */
 export function precacheListingTarget(params: unknown): ListingTarget | null {
   if (!params || typeof params !== 'object') return null;

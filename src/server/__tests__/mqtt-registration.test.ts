@@ -53,7 +53,7 @@ function registeredBridge() {
       `elegoo/${SN}/${id}/register_response`,
       Buffer.from(JSON.stringify(data)),
     );
-  return { bridge, client, requestId, connected, reply };
+  return { bridge, client, publish, requestId, connected, reply };
 }
 
 describe('MqttBridge registration replies (ELEG-189)', () => {
@@ -80,6 +80,17 @@ describe('MqttBridge registration replies (ELEG-189)', () => {
     reply(requestId, { error: 'ok' }); // a duplicate reply
     reply(FOREIGN, { error: 'ok' }); // another client registering later
     expect(connected).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for attributes, status and canvas on connect, and sends no file listing (ELEG-222)', () => {
+    const { publish, requestId, reply } = registeredBridge();
+    publish.mockClear();
+    reply(requestId, { error: 'ok' });
+    const methods = publish.mock.calls
+      .filter(([topic]) => String(topic).endsWith('/api_request'))
+      .map(([, body]) => (JSON.parse(body as string) as { method: number }).method);
+    expect(methods).toEqual([1001, 1002, 2005]);
+    expect(methods).not.toContain(1044);
   });
 
   it('still honours our own rejection', () => {
