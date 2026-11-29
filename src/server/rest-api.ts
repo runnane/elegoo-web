@@ -62,6 +62,7 @@ import {
   isPaused,
   mqttPhaseMessage,
 } from '../types.js';
+import { isJobActive } from '../types.js';
 import type { CameraHealth, FanInfo, PrinterStatus } from '../types.js';
 import {
   CameraEvidence,
@@ -1250,6 +1251,12 @@ export function createRestRouter(
           // The camera's state from evidence, with the reason (ELEG-178). Reading it
           // never touches the camera: no probe, the firmware has few client slots.
           camera: currentCameraHealth(config, store),
+          // Whether a print job owns the machine: `true` (printing, paused, or power-loss
+          // recovery), `false` (idle) or `null` while the printer's state is unknown — a
+          // fresh boot before the first status, or a disconnect. `null` is not `false`:
+          // a caller about to interrupt something must treat it as busy (ELEG-215).
+          jobActive:
+            store.status?.machine_status?.status == null ? null : isJobActive(store.status),
           clients: 0, // filled in by ws-transport if needed
           // Which commit is serving this. All-null on an unstamped deploy or a dev
           // run; cached, because this endpoint is polled.
