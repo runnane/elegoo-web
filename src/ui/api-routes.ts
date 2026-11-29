@@ -45,6 +45,7 @@ export const REST_ROUTES: readonly ApiRoute[] = [
     'Download file from printer (?file=&source=local|u-disk|auto; auto: the active print)',
   ),
   r('GET', '/api/files/cached', 'Filenames that have cached gcode (?file=…&source=local|u-disk)'),
+  r('GET', '/api/files/location', 'Resolved {storage, path} of a file by name (?file=)'),
   r('POST', '/api/files/precache', 'Cache a file’s gcode ({file, source?})'),
   r('POST', '/api/files/upload', 'Upload file to printer (multipart, ?source=local|u-disk)'),
   r('GET', '/api/timelapse/video', 'Stream a timelapse video from the printer (?url=)'),

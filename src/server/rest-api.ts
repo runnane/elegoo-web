@@ -1792,6 +1792,30 @@ export function createRestRouter(
       return;
     }
 
+    // ── Where a file is (ELEG-223) ──────────────────────────────────
+    // GET /api/files/location?file=<name> — {storage, path}, resolved as the `auto` preview is.
+    // The printer's status names the active print's file but not its storage; the browser asks
+    // here so its 1045/1046 reads go to the storage the file is on. A read: nothing is sent.
+    if (url.startsWith('/api/files/location') && req.method === 'GET') {
+      const fileName = new URL(url, 'http://localhost').searchParams.get('file');
+      if (!fileName) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Missing file parameter' }));
+        return;
+      }
+      void resolveGcodeLocation(fileName, config).then(
+        (loc) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ storage: loc.storage, path: loc.path }));
+        },
+        (err: Error) => {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: err.message }));
+        },
+      );
+      return;
+    }
+
     // ── List cached gcode files ─────────────────────────────────────
     // GET /api/files/cached?file=<path>…&source=local|u-disk — returns array of filenames
     // that have cached gcode. `source` (default local) applies to every `file` (ELEG-206).
