@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events';
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { StateStore } from '../state-store.js';
 import type { MqttBridge } from '../mqtt-bridge.js';
@@ -236,6 +236,54 @@ describe('getTemperatureData — actual/target/offset shape, degrees Celsius', (
       bed: { actual: 0, target: 0, offset: 0 },
       chamber: { actual: 0, target: 0, offset: 0 },
     });
+  });
+});
+
+/** A request whose body is delivered on the next tick, as the router's readBody expects. */
+function bodyReq(url: string, method: string, body: string): IncomingMessage {
+  const req = new EventEmitter() as unknown as IncomingMessage;
+  Object.assign(req, { url, method, headers: {} });
+  process.nextTick(() => {
+    req.emit('data', Buffer.from(body));
+    req.emit('end');
+  });
+  return req;
+}
+
+describe('createOctoPrintRouter — POST /api/job start sends 1020 with the printer-recognised USB spelling (ELEG-225)', () => {
+  function captureBridge(): { bridge: MqttBridge; sent: Array<[number, unknown]> } {
+    const sent: Array<[number, unknown]> = [];
+    const bridge = {
+      isConnected: true,
+      sendCommand: (m: number, p: unknown) => {
+        sent.push([m, p]);
+      },
+    } as unknown as MqttBridge;
+    return { bridge, sent };
+  }
+
+  it("start with a filename: storage_media is 'u-disk' (ELEG-222 measured 'udisk' unrecognised)", async () => {
+    const { bridge, sent } = captureBridge();
+    const router = createOctoPrintRouter(makeStore(), bridge, stubConfig());
+    const { res, status } = fakeRes();
+    router(
+      bodyReq('/octoprint/api/job', 'POST', '{"command":"start","filename":"part.gcode"}'),
+      res,
+    );
+    await vi.waitFor(() => expect(status()).toBe(204));
+    expect(sent).toEqual([[1020, { filename: 'part.gcode', storage_media: 'u-disk' }]]);
+  });
+
+  it('control: pause carries no storage_media, and a start without a filename sends nothing', async () => {
+    const { bridge, sent } = captureBridge();
+    const router = createOctoPrintRouter(makeStore(), bridge, stubConfig());
+    const a = fakeRes();
+    router(bodyReq('/octoprint/api/job', 'POST', '{"command":"pause","action":"pause"}'), a.res);
+    await vi.waitFor(() => expect(a.status()).toBe(204));
+    const b = fakeRes();
+    router(bodyReq('/octoprint/api/job', 'POST', '{"command":"start"}'), b.res);
+    await vi.waitFor(() => expect(b.status()).toBe(204));
+    expect(sent).toEqual([[1021, {}]]);
   });
 });
 

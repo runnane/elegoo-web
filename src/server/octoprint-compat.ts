@@ -24,6 +24,7 @@ import {
 } from './compat-auth.js';
 import { authorize, extractKey } from './write-auth.js';
 import { printBusyRefusal, printBusyRefusalAll } from './print-guard.js';
+import { USB_STORAGE } from './gcode-location.js';
 import {
   homeCommand,
   moveCommands,
@@ -403,7 +404,7 @@ export function createOctoPrintRouter(
               if (cmd.filename) {
                 bridge.sendCommand(1020, {
                   filename: cmd.filename,
-                  storage_media: 'udisk',
+                  storage_media: USB_STORAGE,
                 });
               }
               break;

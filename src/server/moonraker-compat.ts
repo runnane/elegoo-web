@@ -21,6 +21,7 @@ import { authorize, extractKey } from './write-auth.js';
 import { printBusyRefusalAll } from './print-guard.js';
 import { translateGcode } from './printer-commands.js';
 import { isMoonrakerHttpWrite, MOONRAKER_UNAUTHORIZED } from './moonraker-auth.js';
+import { USB_STORAGE } from './gcode-location.js';
 import { loadavg, freemem } from 'os';
 
 const _log = getLogger('Moonraker');
@@ -387,7 +388,7 @@ export function createMoonrakerRouter(
             if (parsed.filename) {
               bridge.sendCommand(1020, {
                 filename: parsed.filename,
-                storage_media: 'udisk',
+                storage_media: USB_STORAGE,
               });
               json(res, 'ok');
             } else {
@@ -396,7 +397,7 @@ export function createMoonrakerRouter(
           })
           .catch(() => errorResponse(res, 'Invalid JSON'));
       } else {
-        bridge.sendCommand(1020, { filename, storage_media: 'udisk' });
+        bridge.sendCommand(1020, { filename, storage_media: USB_STORAGE });
         json(res, 'ok');
       }
       return true;
