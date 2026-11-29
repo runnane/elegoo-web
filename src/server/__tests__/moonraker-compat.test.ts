@@ -449,7 +449,12 @@ function bodyReq(url: string, method: string, body: string): IncomingMessage {
   return req;
 }
 
-describe('createMoonrakerRouter — POST /printer/print/start sends 1020 with the printer-recognised USB spelling (ELEG-225)', () => {
+describe('createMoonrakerRouter — POST /printer/print/start picks storage_media per file (ELEG-227)', () => {
+  const onLocal = async (name: string) => ({ storage: 'local', path: name });
+  const onUsb = async (name: string) => ({ storage: 'u-disk', path: name });
+  const broken = async (): Promise<{ storage: string; path: string }> => {
+    throw new Error('resolver down');
+  };
   function captureBridge(): { bridge: MqttBridge; sent: Array<[number, unknown]> } {
     const sent: Array<[number, unknown]> = [];
     const bridge = {
@@ -461,24 +466,64 @@ describe('createMoonrakerRouter — POST /printer/print/start sends 1020 with th
     return { bridge, sent };
   }
 
-  it("query-string filename: storage_media is 'u-disk' (ELEG-222 measured 'udisk' unrecognised)", () => {
+  it("query-string filename on the local storage: storage_media is 'local'", async () => {
     const { bridge, sent } = captureBridge();
-    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig());
+    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig(), onLocal);
     const { res } = fakeRes();
     router(fakeReq('/moonraker/printer/print/start?filename=part.gcode', 'POST'), res);
-    expect(sent).toEqual([[1020, { filename: 'part.gcode', storage_media: 'u-disk' }]]);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent).toEqual([[1020, { filename: 'part.gcode', storage_media: 'local' }]]);
   });
 
-  it("JSON-body filename: storage_media is 'u-disk'", async () => {
+  it("query-string filename on the USB drive: 'u-disk' with a leading slash", async () => {
     const { bridge, sent } = captureBridge();
-    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig());
+    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig(), onUsb);
+    const { res } = fakeRes();
+    router(fakeReq('/moonraker/printer/print/start?filename=part.gcode', 'POST'), res);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent).toEqual([[1020, { filename: '/part.gcode', storage_media: 'u-disk' }]]);
+  });
+
+  it("query-string filename, resolver fails: 'local'", async () => {
+    const { bridge, sent } = captureBridge();
+    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig(), broken);
+    const { res } = fakeRes();
+    router(fakeReq('/moonraker/printer/print/start?filename=part.gcode', 'POST'), res);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent).toEqual([[1020, { filename: 'part.gcode', storage_media: 'local' }]]);
+  });
+
+  it("JSON-body filename on the local storage: storage_media is 'local'", async () => {
+    const { bridge, sent } = captureBridge();
+    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig(), onLocal);
     const { res } = fakeRes();
     router(
       bodyReq('/moonraker/printer/print/start', 'POST', '{"filename":"models/part.gcode"}'),
       res,
     );
     await vi.waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent).toEqual([[1020, { filename: 'models/part.gcode', storage_media: 'u-disk' }]]);
+    expect(sent).toEqual([[1020, { filename: 'models/part.gcode', storage_media: 'local' }]]);
+  });
+
+  it("JSON-body filename on the USB drive: 'u-disk' with a leading slash", async () => {
+    const { bridge, sent } = captureBridge();
+    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig(), onUsb);
+    const { res } = fakeRes();
+    router(
+      bodyReq('/moonraker/printer/print/start', 'POST', '{"filename":"models/part.gcode"}'),
+      res,
+    );
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent).toEqual([[1020, { filename: '/models/part.gcode', storage_media: 'u-disk' }]]);
+  });
+
+  it("JSON-body filename, resolver fails: 'local'", async () => {
+    const { bridge, sent } = captureBridge();
+    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig(), broken);
+    const { res } = fakeRes();
+    router(bodyReq('/moonraker/printer/print/start', 'POST', '{"filename":"part.gcode"}'), res);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent).toEqual([[1020, { filename: 'part.gcode', storage_media: 'local' }]]);
   });
 
   it('control: pause carries no storage_media, and a JSON start without a filename sends nothing', async () => {

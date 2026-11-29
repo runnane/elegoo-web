@@ -60,6 +60,31 @@ export function downloadPathFor(storage: unknown): string {
   }
 }
 
+/** Resolves where a requested file lives (rest-api's `resolveGcodeLocation`, config bound). */
+export type LocationResolver = (fileName: string) => Promise<GcodeLocation>;
+
+/**
+ * The 1020 (start print) params for `fileName` (ELEG-227). The compat layers list the printer's
+ * local root, so the storage is chosen per file and defaults to `local`: only a file the
+ * resolver puts on another storage is started there, with the leading `/` the local protocol
+ * reference says a non-local filename needs. A resolver that throws is read as local.
+ */
+export async function startPrintParams(
+  fileName: string,
+  resolve?: LocationResolver,
+): Promise<{ filename: string; storage_media: string }> {
+  let loc: GcodeLocation | undefined;
+  try {
+    loc = resolve ? await resolve(fileName) : undefined;
+  } catch {
+    loc = undefined;
+  }
+  const storage = normalizeStorage(loc?.storage);
+  if (!loc || storage === LOCAL_STORAGE)
+    return { filename: fileName, storage_media: LOCAL_STORAGE };
+  return { filename: `/${normalizePath(loc.path)}`, storage_media: storage };
+}
+
 // ── Refs: one string per location, for sets, maps and logs ──────────
 // A local file's ref is its path, so the local root's refs are the bare names they always
 // were. Any other storage is prefixed. A local file literally named `u-disk:…` would read
