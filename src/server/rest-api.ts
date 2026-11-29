@@ -37,6 +37,11 @@ import { guardHttp } from './write-auth.js';
 import { captureLogDir, gcodeCacheDir } from './data-paths.js';
 import { getLogger } from './logger.js';
 import {
+  printerDownloadGate,
+  type DownloadPriority,
+  type ReleaseDownload,
+} from './printer-download-gate.js';
+import {
   buildPrinterDownloadPath,
   resolveTimelapseUpstream,
   type TimelapseDownload,
@@ -235,7 +240,8 @@ export async function handleFileDownload(
   const port = upstream.port ?? 80;
   const timeoutMs = upstream.timeoutMs ?? PRINTER_DOWNLOAD_TIMEOUT_MS;
   // Try serving from cache first (gcode files only)
-  if (isGcode) {
+  const serveFromCache = async (): Promise<boolean> => {
+    if (!isGcode) return false;
     try {
       await ensureCacheDir();
       const cached = await getCachedGcode(fileName, config);
@@ -248,12 +254,14 @@ export async function handleFileDownload(
           'Content-Length': String(s.size),
         });
         createReadStream(cached).pipe(res);
-        return;
+        return true;
       }
     } catch {
       /* cache miss, fall through to printer */
     }
-  }
+    return false;
+  };
+  if (await serveFromCache()) return;
 
   // Not cached, and the printer will not serve it right now: say so at once rather
   // than holding a connection open for ~75 s that cannot succeed (ELEG-203).
@@ -261,6 +269,15 @@ export async function handleFileDownload(
     log.info(`Download proxy: ${fileName} not cached and the printer is printing, refusing`);
     res.writeHead(409, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: upstream.busyReason }));
+    return;
+  }
+
+  // One printer download at a time, user requests ahead of the idle precache (ELEG-205).
+  // The turn is held until the upstream request closes, however it ends.
+  const release = await printerDownloadGate.acquire('user');
+  // The browser may have left while this queued, and the precache may have cached the file.
+  if (res.destroyed || (await serveFromCache())) {
+    release();
     return;
   }
 
@@ -370,6 +387,9 @@ export async function handleFileDownload(
       }
     },
   );
+  // 'close' fires when the exchange completes and when the connection is torn down, so
+  // every path (success, error, timeout, client gone) returns the turn.
+  proxyReq.on('close', release);
   proxyReq.on('error', (err) => {
     const code = (err as NodeJS.ErrnoException).code;
     log.error(`Download proxy error: ${code} ${err.message}`);
@@ -393,13 +413,26 @@ export async function precacheGcodeAsync(
   fileName: string,
   config: ServiceConfig,
   source = 'local',
+  priority: DownloadPriority = 'user',
+  port = 80,
 ): Promise<{ ok: boolean; cached: boolean; size: number; error?: string }> {
+  let release: ReleaseDownload | null = null;
   try {
     await ensureCacheDir();
     const existing = await getCachedGcode(fileName, config);
     if (existing) {
       const s = await stat(existing);
       log.info(`Precache: ${fileName} already cached (${s.size} bytes)`);
+      return { ok: true, cached: true, size: s.size };
+    }
+
+    // One printer download at a time (ELEG-205). Re-checked after the wait: another
+    // download may have cached this very file while this one queued.
+    release = await printerDownloadGate.acquire(priority);
+    const afterWait = await getCachedGcode(fileName, config);
+    if (afterWait) {
+      const s = await stat(afterWait);
+      log.info(`Precache: ${fileName} cached while waiting (${s.size} bytes)`);
       return { ok: true, cached: true, size: s.size };
     }
 
@@ -417,7 +450,7 @@ export async function precacheGcodeAsync(
       const proxyReq = httpRequest(
         {
           hostname: config.printerIp,
-          port: 80,
+          port,
           path: `${dlPath}?X-Token=${encodeURIComponent(config.printerPassword)}&file_name=${encodeURIComponent(fileName)}`,
           method: 'GET',
           timeout: 120_000,
@@ -481,6 +514,8 @@ export async function precacheGcodeAsync(
     const msg = (err as Error).message;
     log.warn(`Precache failed for ${fileName}: ${msg}`);
     return { ok: false, cached: false, size: 0, error: msg };
+  } finally {
+    release?.();
   }
 }
 

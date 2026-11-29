@@ -51,6 +51,7 @@ import { MOONRAKER_VERSION, AVAILABLE_OBJECTS, queryObjects } from './moonraker-
 import { createOctoPrintRouter } from './octoprint-compat.js';
 import { getLogger } from './logger.js';
 import { cacheGcodeBuffer } from './rest-api.js';
+import { printerDownloadGate } from './printer-download-gate.js';
 import { authorize, checkKey, extractKey } from './write-auth.js';
 import { printBusyRefusalAll } from './print-guard.js';
 import { translateGcode } from './printer-commands.js';
@@ -2033,7 +2034,7 @@ export class MoonrakerServer {
       const [, root, filePath] = fileDownloadMatch;
       // Only handle known roots (not actual API endpoints)
       if (!['list', 'directory', 'metadata', 'roots', 'upload'].includes(root)) {
-        this.handleFileDownload(res, decodeURIComponent(filePath));
+        void this.handleFileDownload(res, decodeURIComponent(filePath));
         return;
       }
     }
@@ -2235,8 +2236,14 @@ export class MoonrakerServer {
   // ── File download proxy ────────────────────────────────────────
   // GET /server/files/{root}/{filepath}
   // e.g. GET /server/files/gcodes/benchy.gcode
-  private handleFileDownload(res: ServerResponse, filePath: string): void {
+  private async handleFileDownload(res: ServerResponse, filePath: string): Promise<void> {
     log.info(`File download: ${filePath}`);
+    // One printer download at a time, shared with the REST proxy and the precache (ELEG-205).
+    const release = await printerDownloadGate.acquire('user');
+    if (res.destroyed) {
+      release();
+      return;
+    }
     const proxyReq = httpRequest(
       {
         hostname: this.config.printerIp,
@@ -2264,6 +2271,9 @@ export class MoonrakerServer {
         proxyRes.pipe(res);
       },
     );
+    // Every way the exchange ends — done, error, timeout, client gone — returns the turn.
+    proxyReq.on('close', release);
+    res.on('close', () => proxyReq.destroy());
     proxyReq.on('error', (err) => {
       log.error(`File download error: ${(err as NodeJS.ErrnoException).code} ${err.message}`);
       if (!res.headersSent) jsonError(res, 'Failed to connect to printer', 502);
