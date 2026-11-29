@@ -44,6 +44,7 @@ beforeAll(async () => {
     dataDir: dir,
   } as unknown as ServiceConfig;
   await cacheGcodeBuffer('cached part.gcode', Buffer.from('G1 X1\n'), config);
+  await cacheGcodeBuffer('usb part.gcode', Buffer.from('G1 X2\n'), config, 'u-disk');
   server = createServer(
     createRestRouter(new StubStore() as unknown as StateStore, config, null, null, {
       isConnected: true,
@@ -62,8 +63,12 @@ afterAll(async () => {
 });
 
 async function cachedAmong(...names: string[]): Promise<string[]> {
+  return cachedOn('', ...names);
+}
+
+async function cachedOn(source: string, ...names: string[]): Promise<string[]> {
   const q = names.map((n) => `file=${encodeURIComponent(n)}`).join('&');
-  const res = await fetch(`${base}/api/files/cached?${q}`);
+  const res = await fetch(`${base}/api/files/cached?${q}${source ? `&source=${source}` : ''}`);
   expect(res.status).toBe(200);
   return ((await res.json()) as { cached: string[] }).cached;
 }
@@ -78,5 +83,12 @@ describe('GET /api/files/cached (ELEG-220)', () => {
     expect(await cachedAmong('never cached.gcode', 'cached part.gcode')).toEqual([
       'cached part.gcode',
     ]);
+  });
+
+  it('answers for the storage the client names, local when it names none (ELEG-206)', async () => {
+    expect(await cachedOn('u-disk', 'usb part.gcode', 'cached part.gcode')).toEqual([
+      'usb part.gcode',
+    ]);
+    expect(await cachedAmong('usb part.gcode', 'cached part.gcode')).toEqual(['cached part.gcode']);
   });
 });

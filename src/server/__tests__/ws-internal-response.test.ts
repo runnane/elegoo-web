@@ -12,7 +12,7 @@ import { createServer, type Server } from 'http';
 import type { AddressInfo } from 'net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { GcodePrecacher, PRECACHE_LIST_PARAMS } from '../gcode-precache.js';
+import { GcodePrecacher, precacheListParams } from '../gcode-precache.js';
 import type { MqttBridge } from '../mqtt-bridge.js';
 import type { StateStore } from '../state-store.js';
 import { WebSocketTransport } from '../ws-transport.js';
@@ -45,11 +45,14 @@ const store = Object.assign(new EventEmitter(), {
   getEventLog: () => [],
 });
 
+// The bridge numbers every request it sends; the precache keeps the ids of its own (ELEG-206).
+let nextId = 4101;
+let printerStatus: unknown = null;
 const precacher = new GcodePrecacher({
-  status: () => null,
+  status: () => printerStatus as never,
   isCached: async () => true,
   download: async () => ({ ok: true }),
-  requestList: () => {},
+  requestList: () => nextId++,
   max: 5,
 });
 
@@ -116,26 +119,42 @@ async function fence(): Promise<void> {
 
 const responses1044 = () => received.filter((m) => m.type === 'response' && m.method === 1044);
 
-describe('1044 replies on /ws (ELEG-204)', () => {
-  it('a reply to the precacher own local-root listing is not broadcast', async () => {
-    precacher.onSent({ id: 4101, method: 1044, params: { ...PRECACHE_LIST_PARAMS } });
+const broadcastFor = (id: number) =>
+  responses1044().filter((m) => (m.data as { id: number }).id === id);
+
+describe('1044 replies on /ws (ELEG-204, ELEG-206)', () => {
+  it('replies to the precacher own listings — local root and USB drive — are not broadcast', async () => {
+    // Entering idle with a drive in: the precache lists the local root (4101) and the USB root (4102).
+    printerStatus = { machine_status: { status: 1 }, external_device: { u_disk: true } };
+    precacher.onStatus();
+    // Relayed to onSent like every command, as index.ts wires it.
+    precacher.onSent({ id: 4101, method: 1044, params: precacheListParams('local', '/') });
+    precacher.onSent({ id: 4102, method: 1044, params: precacheListParams('u-disk', '/') });
     store.emit('response', 1044, { id: 4101, result: { file_list: [] } });
+    store.emit('response', 1044, { id: 4102, result: { file_list: [] } });
     await fence();
-    expect(responses1044().filter((m) => (m.data as { id: number }).id === 4101)).toEqual([]);
-    // The precacher listener ran first and consumed its pending id; `owns` must outlive that.
+    expect(broadcastFor(4101)).toEqual([]);
+    expect(broadcastFor(4102)).toEqual([]);
+    // The precacher listener ran first and consumed its pending ids; `owns` must outlive that.
     expect(precacher.owns(4101)).toBe(true);
+    expect(precacher.owns(4102)).toBe(true);
   });
 
   it('a browser-originated 1044 reply is still broadcast', async () => {
-    store.emit('response', 1044, { id: 4102, result: { file_list: [] } });
+    store.emit('response', 1044, { id: 4202, result: { file_list: [] } });
     await fence();
-    expect(responses1044().filter((m) => (m.data as { id: number }).id === 4102)).toHaveLength(1);
+    expect(broadcastFor(4202)).toHaveLength(1);
   });
 
-  it('a browser listing of another storage is not owned even when the precacher is active', async () => {
-    precacher.onSent({ id: 4103, method: 1044, params: { storage_media: 'udisk', dir: '' } });
-    store.emit('response', 1044, { id: 4103, result: { file_list: [] } });
+  it('a browser listing with the precacher own params is still broadcast', async () => {
+    // The Files view's Local and USB tabs send exactly what the precache sends; the bridge
+    // relays them to onSent too. Matching params is not ownership — only the id is.
+    precacher.onSent({ id: 4203, method: 1044, params: precacheListParams('local', '/') });
+    precacher.onSent({ id: 4204, method: 1044, params: precacheListParams('u-disk', '/') });
+    store.emit('response', 1044, { id: 4203, result: { file_list: [] } });
+    store.emit('response', 1044, { id: 4204, result: { file_list: [] } });
     await fence();
-    expect(responses1044().filter((m) => (m.data as { id: number }).id === 4103)).toHaveLength(1);
+    expect(broadcastFor(4203)).toHaveLength(1);
+    expect(broadcastFor(4204)).toHaveLength(1);
   });
 });

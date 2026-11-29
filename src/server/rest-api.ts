@@ -38,7 +38,18 @@ import { applyCors, corsHeaders } from './cors.js';
 import { guardHttp } from './write-auth.js';
 import { captureLogDir, gcodeCacheDir } from './data-paths.js';
 import {
+  LOCAL_STORAGE,
+  USB_STORAGE,
+  downloadPathFor,
+  gcodeLocation,
+  normalizeStorage,
+  startedLocation,
+  type GcodeLocation,
+} from './gcode-location.js';
+import {
   isCachedFresh,
+  isListed,
+  listedNamed,
   listedStamp,
   recordDownloaded,
   removeCachedSource,
@@ -106,10 +117,19 @@ export const GCODE_CACHE_MAX = 10; // keep at most N cached files
 // routinely hold a same-named file (a slicer's default export name) with
 // different contents, and the cache dir is shared process-wide. `printerKey`
 // is `config.printerIp`, which already follows the active preset (ELEG-95).
-export function gcodeCacheKey(printerKey: string, fileName: string): string {
-  return (
-    createHash('sha256').update(`${printerKey}\0${fileName}`).digest('hex').slice(0, 16) + '.gcode'
-  );
+//
+// And by location (ELEG-206): `fileName` is the path on its storage (`models/a.gcode` in a
+// subfolder, see gcode-location.ts), so the directory is always part of the key. The local
+// storage hashes exactly what it always did — a local-root key is byte-identical to the key
+// before ELEG-206, so caches made then stay valid. Any other storage adds the storage, so a
+// file on the USB drive never shares a key with a same-named local one.
+export function gcodeCacheKey(printerKey: string, fileName: string, storage?: unknown): string {
+  const loc = gcodeLocation(fileName, storage);
+  const material =
+    loc.storage === LOCAL_STORAGE
+      ? `${printerKey}\0${loc.path}`
+      : `${printerKey}\0${loc.storage}\0${loc.path}`;
+  return createHash('sha256').update(material).digest('hex').slice(0, 16) + '.gcode';
 }
 
 async function ensureCacheDir(): Promise<void> {
@@ -121,16 +141,17 @@ export async function cacheGcodeBuffer(
   fileName: string,
   data: Buffer,
   config: ServiceConfig,
+  storage: string = LOCAL_STORAGE,
 ): Promise<void> {
   try {
     await ensureCacheDir();
-    const key = gcodeCacheKey(config.printerIp, fileName);
+    const key = gcodeCacheKey(config.printerIp, fileName, storage);
     const cachePath = join(gcodeCacheDir(), key);
     await writeFile(cachePath, data);
     // These bytes replace whatever the listing reports now; the next listing that
     // differs is this upload arriving, and is adopted (ELEG-207).
     await writeCachedSource(key, {
-      uploadedOver: listedStamp(config.printerIp, fileName) ?? null,
+      uploadedOver: listedStamp(config.printerIp, fileName, storage) ?? null,
     });
     await evictOldCache();
     log.info(`Cached uploaded gcode: ${fileName} (${data.length} bytes)`);
@@ -145,13 +166,17 @@ export async function cacheGcodeBuffer(
  * Every cache read goes through here: the download proxy (before and after its gate
  * wait), `precacheGcodeAsync` (likewise) and the idle precacher's `isCached`.
  */
-async function getCachedGcode(fileName: string, config: ServiceConfig): Promise<string | null> {
+async function getCachedGcode(
+  fileName: string,
+  config: ServiceConfig,
+  storage: string = LOCAL_STORAGE,
+): Promise<string | null> {
   try {
-    const key = gcodeCacheKey(config.printerIp, fileName);
+    const key = gcodeCacheKey(config.printerIp, fileName, storage);
     const cached = join(gcodeCacheDir(), key);
     const s = await stat(cached);
     if (s.size === 0) return null;
-    if (!(await isCachedFresh(config.printerIp, fileName, key))) {
+    if (!(await isCachedFresh(config.printerIp, fileName, key, storage))) {
       log.info(`Gcode cache: ${fileName} changed on the printer since it was cached, refetching`);
       return null;
     }
@@ -162,26 +187,73 @@ async function getCachedGcode(fileName: string, config: ServiceConfig): Promise<
   return null;
 }
 
-/** Whether `fileName` is in the gcode cache for the active printer, and current (ELEG-201, ELEG-207). */
-export async function isGcodeCached(fileName: string, config: ServiceConfig): Promise<boolean> {
-  return (await getCachedGcode(fileName, config)) !== null;
+/**
+ * Whether `fileName` (a path on `storage`, default the local storage) is in the gcode cache
+ * for the active printer, and current (ELEG-201, ELEG-207, ELEG-206).
+ */
+export async function isGcodeCached(
+  fileName: string,
+  config: ServiceConfig,
+  storage: string = LOCAL_STORAGE,
+): Promise<boolean> {
+  return (await getCachedGcode(fileName, config, storage)) !== null;
+}
+
+/**
+ * Where the active print's file is, for the preview (ELEG-206). The printer's status reports
+ * the file's name and nothing about its storage — and whether that name carries a subfolder
+ * is unmeasured — so this is the best evidence available, strongest first:
+ * 1. the print start (1020) this service sent for that file (same path, or same file name);
+ * 2. the storage whose latest recorded listing holds that exact path — local first;
+ * 3. for a bare name, the one recorded listing entry anywhere with that file name, when
+ *    exactly one exists (a subfolder print whose status drops the folder);
+ * 4. a cached copy on the USB drive when there is none on the local storage;
+ * 5. otherwise the local storage at that path, which is what the preview always asked for.
+ * A print started at the printer's own screen from a location no listing has covered, or with
+ * a same-named file in more than one place, can resolve to the wrong one or miss — the status
+ * gives nothing better.
+ */
+export async function resolveGcodeLocation(
+  fileName: string,
+  config: ServiceConfig,
+): Promise<GcodeLocation> {
+  const asked = gcodeLocation(fileName);
+  const started = startedLocation(config.printerIp, fileName);
+  if (started) return started;
+  for (const storage of [LOCAL_STORAGE, USB_STORAGE]) {
+    if (isListed(config.printerIp, asked.path, storage)) return { storage, path: asked.path };
+  }
+  if (!asked.path.includes('/')) {
+    const named = listedNamed(config.printerIp, asked.path);
+    if (named.length === 1) return named[0];
+  }
+  const exists = (storage: string) =>
+    stat(join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, asked.path, storage))).then(
+      (s) => s.size > 0,
+      () => false,
+    );
+  if (!(await exists(LOCAL_STORAGE)) && (await exists(USB_STORAGE))) {
+    return { storage: USB_STORAGE, path: asked.path };
+  }
+  return asked;
 }
 
 /**
  * Give the cached copies of `oldestFirst` strictly increasing mtimes, one second apart,
  * ending now (ELEG-201). `evictOldCache` drops the oldest mtime, so this makes eviction
  * follow the printer's file order rather than the order the files happened to download in.
- * A name that is not cached is skipped.
+ * A plain string is a local path; a file that is not cached is skipped.
  */
 export async function restampGcodeCache(
-  oldestFirst: readonly string[],
+  oldestFirst: readonly (string | GcodeLocation)[],
   config: ServiceConfig,
 ): Promise<void> {
   const now = Date.now() / 1000;
   await Promise.all(
-    oldestFirst.map(async (name, i) => {
+    oldestFirst.map(async (item, i) => {
+      const loc = typeof item === 'string' ? gcodeLocation(item) : item;
       const t = now - (oldestFirst.length - 1 - i);
-      const p = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, name));
+      const p = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, loc.path, loc.storage));
       await utimes(p, t, t).catch(() => {});
     }),
   );
@@ -272,12 +344,14 @@ export async function handleFileDownload(
 ): Promise<void> {
   const port = upstream.port ?? 80;
   const timeoutMs = upstream.timeoutMs ?? PRINTER_DOWNLOAD_TIMEOUT_MS;
+  // The cache key and the printer path both follow the storage (ELEG-206).
+  const storage = normalizeStorage(source);
   // Try serving from cache first (gcode files only)
   const serveFromCache = async (): Promise<boolean> => {
     if (!isGcode) return false;
     try {
       await ensureCacheDir();
-      const cached = await getCachedGcode(fileName, config);
+      const cached = await getCachedGcode(fileName, config, storage);
       if (cached) {
         log.info(`Download proxy: serving ${fileName} from cache`);
         const s = await stat(cached);
@@ -314,15 +388,10 @@ export async function handleFileDownload(
     return;
   }
 
-  const pathMap: Record<string, string> = {
-    local: '/download',
-    'u-disk': '/download/udisk',
-    'sd-card': '/download/sdcard',
-  };
-  const dlPath = pathMap[source] ?? '/download';
+  const dlPath = downloadPathFor(storage);
   log.info(`Download proxy: ${fileName} from ${dlPath}`);
   // The version being fetched, captured before the bytes start (ELEG-207).
-  const sourceStamp = listedStamp(config.printerIp, fileName);
+  const sourceStamp = listedStamp(config.printerIp, fileName, storage);
 
   let failed = false;
   let discardPartial: (() => void) | null = null;
@@ -389,7 +458,7 @@ export async function handleFileDownload(
       // `.part` name and only renamed into place once the whole body arrived, so a
       // partial file can never be served from the cache.
       if (isGcode) {
-        const cacheKey = gcodeCacheKey(config.printerIp, fileName);
+        const cacheKey = gcodeCacheKey(config.printerIp, fileName, storage);
         const cachePath = join(gcodeCacheDir(), cacheKey);
         const partPath = `${cachePath}.part`;
         const cacheStream = createWriteStream(partPath);
@@ -454,9 +523,11 @@ export async function precacheGcodeAsync(
   port = 80,
 ): Promise<{ ok: boolean; cached: boolean; size: number; error?: string }> {
   let release: ReleaseDownload | null = null;
+  // The cache key and the printer path both follow the storage (ELEG-206).
+  const storage = normalizeStorage(source);
   try {
     await ensureCacheDir();
-    const existing = await getCachedGcode(fileName, config);
+    const existing = await getCachedGcode(fileName, config, storage);
     if (existing) {
       const s = await stat(existing);
       log.info(`Precache: ${fileName} already cached (${s.size} bytes)`);
@@ -466,25 +537,20 @@ export async function precacheGcodeAsync(
     // One printer download at a time (ELEG-205). Re-checked after the wait: another
     // download may have cached this very file while this one queued.
     release = await printerDownloadGate.acquire(priority);
-    const afterWait = await getCachedGcode(fileName, config);
+    const afterWait = await getCachedGcode(fileName, config, storage);
     if (afterWait) {
       const s = await stat(afterWait);
       log.info(`Precache: ${fileName} cached while waiting (${s.size} bytes)`);
       return { ok: true, cached: true, size: s.size };
     }
 
-    const pathMap: Record<string, string> = {
-      local: '/download',
-      'u-disk': '/download/udisk',
-      'sd-card': '/download/sdcard',
-    };
-    const dlPath = pathMap[source] ?? '/download';
+    const dlPath = downloadPathFor(storage);
     log.info(`Precache: downloading ${fileName} from ${dlPath}`);
 
-    const cacheKey = gcodeCacheKey(config.printerIp, fileName);
+    const cacheKey = gcodeCacheKey(config.printerIp, fileName, storage);
     const cachePath = join(gcodeCacheDir(), cacheKey);
     // The version being fetched, captured before the bytes start (ELEG-207).
-    const sourceStamp = listedStamp(config.printerIp, fileName);
+    const sourceStamp = listedStamp(config.printerIp, fileName, storage);
 
     const size = await new Promise<number>((resolve, reject) => {
       const proxyReq = httpRequest(
@@ -1679,12 +1745,14 @@ export function createRestRouter(
     }
 
     // ── File download proxy ─────────────────────────────────────────
-    // GET /api/files/download?file=<path>&source=local|u-disk|sd-card
-    // Gcode files are cached on disk so they can be served even when the printer is busy
+    // GET /api/files/download?file=<path>&source=local|u-disk|sd-card|auto
+    // Gcode files are cached on disk so they can be served even when the printer is busy.
+    // `auto` is the preview of the active print, whose storage the printer does not report:
+    // the service resolves it (ELEG-206, `resolveGcodeLocation`).
     if (url.startsWith('/api/files/download') && req.method === 'GET') {
       const params = new URL(url, 'http://localhost').searchParams;
       const fileName = params.get('file');
-      const source = params.get('source') || 'local';
+      const requested = params.get('source') || LOCAL_STORAGE;
       if (!fileName) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Missing file parameter' }));
@@ -1693,11 +1761,19 @@ export function createRestRouter(
 
       const isGcode = fileName.toLowerCase().endsWith('.gcode');
       const baseName = fileName.split('/').pop() || 'file';
+      const busyReason = downloadBusyReason(store.status);
 
       // Try cache first, then fall through to printer proxy
-      void handleFileDownload(res, fileName, baseName, source, isGcode, config, {
-        busyReason: downloadBusyReason(store.status),
-      });
+      void (async () => {
+        // A resolved location is sent in the normal form the precache downloads it under.
+        const loc =
+          requested === 'auto'
+            ? await resolveGcodeLocation(fileName, config)
+            : { storage: requested, path: fileName };
+        await handleFileDownload(res, loc.path, baseName, loc.storage, isGcode, config, {
+          busyReason,
+        });
+      })();
       return;
     }
 
@@ -1717,17 +1793,19 @@ export function createRestRouter(
     }
 
     // ── List cached gcode files ─────────────────────────────────────
-    // GET /api/files/cached — returns array of filenames that have cached gcode
+    // GET /api/files/cached?file=<path>…&source=local|u-disk — returns array of filenames
+    // that have cached gcode. `source` (default local) applies to every `file` (ELEG-206).
     if (url.startsWith('/api/files/cached') && req.method === 'GET') {
       void (async () => {
         try {
           const params = new URL(req.url || '', 'http://localhost').searchParams;
           const checkFiles = params.getAll('file');
+          const storage = normalizeStorage(params.get('source'));
           const cached: string[] = [];
           // Through the shared helper, so the key and the freshness rule are never
           // re-derived here (ELEG-220; the bare-name hash had not matched since ELEG-105).
           for (const f of checkFiles) {
-            if (await isGcodeCached(f, config)) cached.push(f);
+            if (await isGcodeCached(f, config, storage)) cached.push(f);
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ cached }));
@@ -1882,7 +1960,8 @@ export function createRestRouter(
 
           // Cache the uploaded gcode on the service for preview
           if (fileName.toLowerCase().endsWith('.gcode')) {
-            void cacheGcodeBuffer(fileName, fileData, config);
+            // Under the storage it was uploaded to, not always the local one (ELEG-206).
+            void cacheGcodeBuffer(fileName, fileData, config, normalizeStorage(source));
           }
 
           res.writeHead(200, { 'Content-Type': 'application/json' });

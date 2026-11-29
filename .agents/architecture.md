@@ -116,10 +116,22 @@ plausible in older notes.
 `gcode-preview.ts` and `canvas.ts` are the heavy ones (Three.js). Gcode is fetched
 through the service's gcode cache. The printer does not serve `/download` at all while
 printing (ELEG-136), so `src/server/gcode-precache.ts` fills the cache while it is idle
-(ELEG-201): each local-root 1044 listing — the service asks for one whenever the printer
-enters idle — queues the newest uncached `.gcode` files, downloaded one at a time and
-only while `machine_status` is 1. A print-start precache remains as a fallback but is
-skipped while printing. That cache is why the preview loads at all mid-print.
+(ELEG-201): whenever the printer enters idle the service lists the local root, the USB
+drive's root (when one is in) and up to eight subfolders of those roots, one level deep
+(ELEG-206), and queues the newest uncached `.gcode` files across all of them, downloaded
+one at a time and only while `machine_status` is 1. A print-start precache remains as a
+fallback but is skipped while printing. That cache is why the preview loads at all mid-print.
+
+The cache key is the printer, the storage and the path on it (`gcode-location.ts`,
+`gcodeCacheKey`); the local root's key is unchanged from before ELEG-206. The printer's
+status names the active file but **not its storage**, so the preview asks
+`/api/files/download?source=auto` and the service resolves it (`resolveGcodeLocation`): the
+1020 it sent for that file, else the location whose listing holds that path (local first),
+else — for a bare name — the one listed entry anywhere with that file name, else a USB-only
+cached copy, else local. Whether the status names a subfolder print with its folder is
+unmeasured; both forms resolve. Only the precache's own listings are hidden from `/ws`
+(`owns`, by the id the bridge returned) — a browser listing with the same params is the
+browser's.
 
 ## Optional subsystems
 

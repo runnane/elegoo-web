@@ -38,6 +38,13 @@ interface SceneManagerInternals {
  */
 let preview: GCodePreview | null = null;
 let loadedFile = '';
+/** The `source` `loadedFile` was requested with, so a reload asks for the same file. */
+let loadedSource = 'local';
+/**
+ * The `source` for the active print's file. The printer's status does not say which storage
+ * it is on, so `/api/files/download` resolves it (ELEG-206, `resolveGcodeLocation`).
+ */
+const ACTIVE_PRINT_SOURCE = 'auto';
 let loading = false;
 let lastEndLayer = -1;
 let followMode = localStorage.getItem('gcode-follow') !== 'false';
@@ -124,8 +131,8 @@ function updateFilamentColor(state: PrinterState): void {
   if (sig === lastFilamentColor || sig === '') return;
   lastFilamentColor = sig;
   cachedColorMap = state.colorMap;
-  // Colors can only be set at construction, so re-load
-  loadGcode(loadedFile);
+  // Colors can only be set at construction, so re-load — from the same storage (ELEG-206)
+  loadGcode(loadedFile, loadedSource);
 }
 
 /** Throttle full gcode-preview renders (geometry rebuild) to max 2 FPS */
@@ -182,7 +189,9 @@ export function renderGcodePreview(state: PrinterState): void {
     cachedColorMap = state.colorMap;
     lastFilamentColor = state.colorMap.map((c) => `${c.t}:${c.color}`).join(',');
     if (filename !== loadedFile) {
-      setTimeout(() => loadGcode(filename), 3000);
+      // The status names the file but not its storage: the service resolves it, so a print
+      // from the USB drive or a subfolder finds its cached copy (ELEG-206).
+      setTimeout(() => loadGcode(filename, ACTIVE_PRINT_SOURCE), 3000);
     }
   }
 
@@ -271,7 +280,7 @@ function initPreview(colorMap?: Array<{ t: number; color: string }>): GCodePrevi
  * the download proxy and the local file input both end here (ELEG-151: the file
  * input used to skip the first three steps and left the 60fps loop running).
  */
-function finishLoad(p: GCodePreview, filename: string, label: string): void {
+function finishLoad(p: GCodePreview, filename: string, label: string, source = 'local'): void {
   // Stop the library's built-in 60fps animate loop — it calls WebGL render()
   // every frame, leaking ~23 MB/s. We render on-demand instead.
   stopAnimateLoop(p.sceneManager);
@@ -281,6 +290,7 @@ function finishLoad(p: GCodePreview, filename: string, label: string): void {
   p.sceneManager.controls.addEventListener('change', onOrbitChange);
 
   loadedFile = filename;
+  loadedSource = source;
   // Whatever is on screen now was chosen after the refusal; do not replace it later.
   pendingAfterPrint = null;
 
@@ -357,7 +367,7 @@ export async function loadGcode(filename: string, source = 'local'): Promise<voi
     // Process gcode (v3 is async)
     await preview.processGCode(gcode);
 
-    finishLoad(preview, filename, shortName(filename));
+    finishLoad(preview, filename, shortName(filename), source);
   } catch (err) {
     console.error('Gcode preview load error:', err);
     if (statusEl) statusEl.textContent = `Error: ${(err as Error).message}`;

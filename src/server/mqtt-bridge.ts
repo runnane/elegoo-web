@@ -404,18 +404,24 @@ export class MqttBridge extends EventEmitter {
     this.commandGuard = guard;
   }
 
-  sendCommand(method: number, params: Record<string, unknown>): void {
+  /**
+   * Publish one request. Returns the id it was sent under — the id the printer's reply
+   * echoes — or null when nothing was sent (refused, or not connected). The precache uses it
+   * to know its own listings from a browser's with the same params (ELEG-204, ELEG-206).
+   */
+  sendCommand(method: number, params: Record<string, unknown>): number | null {
     const refusal = this.commandGuard?.(method, params) ?? null;
     if (refusal !== null) {
       log.warn(`Dropped method ${method} at the bridge: ${refusal}`);
-      return;
+      return null;
     }
-    if (!this.client || !this.sn) return;
+    if (!this.client || !this.sn) return null;
     this.commandId++;
     const topic = `elegoo/${this.sn}/${this.clientId}/api_request`;
     const msg = { id: this.commandId, method, params };
     this.client.publish(topic, JSON.stringify(msg));
     this.emit('raw', 'sent', topic, msg);
+    return msg.id;
   }
 
   /** Force a reconnect by tearing down the old client and calling connect() again */
