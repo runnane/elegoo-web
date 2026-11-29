@@ -132,7 +132,7 @@ const printQueue = new PrintQueue(store, bridge, printQueueFile());
 const precacher = new GcodePrecacher({
   status: () => store.status,
   isCached: (name) => isGcodeCached(name, config),
-  download: (name) => precacheGcodeAsync(name, config),
+  download: (name) => precacheGcodeAsync(name, config, 'local', 'background'),
   requestList: () => bridge.sendCommand(1044, { ...PRECACHE_LIST_PARAMS }),
   restamp: (oldestFirst) => restampGcodeCache(oldestFirst, config),
   max: GCODE_CACHE_MAX,
