@@ -53,8 +53,11 @@ async function fetchCachedStatus(
   }
   _fetchingCached = true;
   try {
+    // The storage too: a USB file is cached under its own key (ELEG-206).
     const params = gcodeFiles.map((f) => `file=${encodeURIComponent(f)}`).join('&');
-    const resp = await fetch(`/api/files/cached?${params}`);
+    const resp = await fetch(
+      `/api/files/cached?${params}&source=${encodeURIComponent(currentSource)}`,
+    );
     if (resp.ok) {
       const data = (await resp.json()) as { cached: string[] };
       const newCached = new Set(data.cached);

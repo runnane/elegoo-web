@@ -8,7 +8,8 @@
  * The printer's 1044 listing reports a `create_time` (and a `size`) per file, which change
  * when the file is replaced. So each cached file records the listing entry it was downloaded
  * against (a small sidecar under `gcodeCacheMetaDir()`), and a cached file is **stale** when
- * the latest local-root listing reports something different for that name. Stale means: not
+ * the latest listing of its location (storage + directory, ELEG-206) reports something
+ * different for that name. Stale means: not
  * a cache hit, so the next download replaces it and the precacher queues it again.
  *
  * Deliberately separate from key construction (`gcodeCacheKey`): the key says *which* file,
@@ -30,6 +31,14 @@ import { mkdir, readFile, unlink, writeFile } from 'fs/promises';
 import { join } from 'path';
 import type { FileEntry } from '../types.js';
 import { gcodeCacheMetaDir } from './data-paths.js';
+import {
+  LOCAL_STORAGE,
+  gcodeLocation,
+  joinListedPath,
+  locationRef,
+  parseLocationRef,
+  type GcodeLocation,
+} from './gcode-location.js';
 
 /** What a listing says about one file's content. */
 export interface SourceStamp {
@@ -84,31 +93,59 @@ export function judgeCached(
   return { fresh: true, adopt: current };
 }
 
-// ── The latest local-root listing, per printer ─────────────────────
-// Fed only from listings attributed to the printer's local root (`GcodePrecacher.onFileList`)
-// — never from `store.files`, which also holds u-disk and subfolder listings, where a
-// same-named file would make a local cached copy look stale. Merged rather than replaced,
-// so a paged listing does not forget the files on the other pages.
-const listings = new Map<string, Map<string, SourceStamp>>();
+// ── The latest listing of each location, per printer ──────────────
+// Fed only from listings attributed to a known storage and directory
+// (`GcodePrecacher.onFileList`) — never from `store.files`, which holds whichever listing
+// arrived last with no record of where it came from. Keyed by location (ELEG-206), so a
+// same-named file on the USB drive or in a subfolder never makes a local cached copy look
+// stale, or the reverse. Merged rather than replaced, so a paged listing does not forget the
+// files on the other pages. A listed file without a stamp is recorded as listed (undefined).
+const listings = new Map<string, Map<string, SourceStamp | undefined>>();
 
-/** Record a local-root listing of the printer `printerKey` (`config.printerIp`). */
-export function recordListing(printerKey: string, files: readonly FileEntry[]): void {
-  let byName = listings.get(printerKey);
-  if (!byName) {
-    byName = new Map();
-    listings.set(printerKey, byName);
+/**
+ * Record a listing of `dir` on `storage` of the printer `printerKey` (`config.printerIp`).
+ * The defaults are the local root, the only listing recorded before ELEG-206.
+ */
+export function recordListing(
+  printerKey: string,
+  files: readonly FileEntry[],
+  storage: string = LOCAL_STORAGE,
+  dir = '/',
+): void {
+  let byRef = listings.get(printerKey);
+  if (!byRef) {
+    byRef = new Map();
+    listings.set(printerKey, byRef);
   }
   for (const f of files) {
-    if (!f || typeof f.filename !== 'string') continue;
-    const stamp = stampOf(f);
-    if (stamp) byName.set(f.filename, stamp);
-    else byName.delete(f.filename);
+    if (!f || typeof f.filename !== 'string' || f.type === 'folder') continue;
+    const ref = locationRef(gcodeLocation(joinListedPath(dir, f.filename), storage));
+    byRef.set(ref, stampOf(f));
   }
 }
 
-/** What the latest listing of `printerKey` reports for `fileName`, if it lists it. */
-export function listedStamp(printerKey: string, fileName: string): SourceStamp | undefined {
-  return listings.get(printerKey)?.get(fileName);
+/** What the latest listing of `printerKey` reports for `path` on `storage`, if it lists it. */
+export function listedStamp(
+  printerKey: string,
+  path: string,
+  storage: string = LOCAL_STORAGE,
+): SourceStamp | undefined {
+  return listings.get(printerKey)?.get(locationRef(gcodeLocation(path, storage)));
+}
+
+/** Whether the latest listing of `storage` on `printerKey` lists `path` at all. */
+export function isListed(printerKey: string, path: string, storage: string): boolean {
+  return listings.get(printerKey)?.has(locationRef(gcodeLocation(path, storage))) ?? false;
+}
+
+/** Every recorded listing entry of `printerKey`, in any location, whose file name is `name`. */
+export function listedNamed(printerKey: string, name: string): GcodeLocation[] {
+  const found: GcodeLocation[] = [];
+  for (const ref of listings.get(printerKey)?.keys() ?? []) {
+    const loc = parseLocationRef(ref);
+    if (loc.path.split('/').pop() === name) found.push(loc);
+  }
+  return found;
 }
 
 /** Forget every listing. For tests only. */
@@ -168,8 +205,9 @@ export async function isCachedFresh(
   printerKey: string,
   fileName: string,
   cacheFile: string,
+  storage: string = LOCAL_STORAGE,
 ): Promise<boolean> {
-  const current = listedStamp(printerKey, fileName);
+  const current = listedStamp(printerKey, fileName, storage);
   if (!current) return true;
   const verdict = judgeCached(await readCachedSource(cacheFile), current);
   if (verdict.adopt) await writeCachedSource(cacheFile, { stamp: verdict.adopt });
