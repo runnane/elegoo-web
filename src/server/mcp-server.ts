@@ -2,52 +2,12 @@
  * MCP (Model Context Protocol) server for the Elegoo CC2 printer.
  *
  * Lightweight design: every tool is a flat function with optional params and slim defaults.
- * All printer capabilities are exposed — read state, control printer, manage files.
+ * All printer capabilities are exposed — read state, inspect camera/reports/queue, control
+ * printer, manage files and CANVAS trays.
  *
- * Resources:
- *   printer://status      — Full printer state summary
- *   printer://files       — File listing
- *   printer://metrics     — Structured metrics snapshot
- *   printer://events      — Event log (print starts, errors, layer changes)
- *   printer://system      — System info (firmware, SN, IP, disk)
- *   printer://zones       — Toolhead zone state
- *
- * Tools (all flat with optional params):
- *   status                — Printer status summary
- *   temperatures          — Current temps
- *   print_progress        — Active print details
- *   files                 — List files
- *   events                — Recent event log
- *   system_info           — Firmware/hardware info
- *   zones                 — Toolhead zone state
- *   layers                — Layer time history
- *   filament_usage        — Per-spool filament tracking
- *   canvas_info           — Canvas/AMS spool status
- *   set_temperature       — Set nozzle/bed temp
- *   fan                   — Set fan speed
- *   speed_mode            — Set speed mode
- *   led                   — Toggle LED
- *   home                  — Home axes
- *   move                  — Jog axis
- *   start_print           — Start a print
- *   pause_print           — Pause print
- *   resume_print          — Resume print
- *   stop_print            — Stop print
- *   auto_level            — Start auto bed leveling
- *   pid_calibrate         — PID auto-tune
- *   vibration_calibrate   — Resonance optimization
- *   self_check            — Combined self-test
- *   delete_file           — Delete a file
- *   load_filament         — Feed filament
- *   unload_filament       — Retract filament
- *   set_auto_refill       — Canvas auto-refill toggle
- *   emergency_stop        — Emergency stop
- *   enable_video_stream   — Enable camera MJPEG stream
- *   send_command          — Raw MQTT command (advanced)
- *
- * Write auth (ELEG-141): every tool from set_temperature down is registered through
- * `writeTool()` and needs SERVICE_API_KEY when one is configured. The read tools, the
- * resources, initialize and tools/list stay open. The key is checked on EVERY HTTP
+ * Write auth (ELEG-141): every tool that mutates printer or queue state is registered
+ * through `writeTool()` and needs SERVICE_API_KEY when one is configured. The read tools,
+ * the resources, initialize and tools/list stay open. The key is checked on EVERY HTTP
  * request in `handleMcpRequest`, never once per session — see `WRITE_SCOPE`.
  */
 
@@ -57,7 +17,23 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { IncomingMessage, ServerResponse } from 'http';
 import type { StateStore } from './state-store.js';
 import type { MqttBridge } from './mqtt-bridge.js';
-import { STATUS_NAMES, SUB_STATUS_NAMES, SPEED_MODE_NAMES, EXCEPTION_NAMES } from '../types.js';
+import type { ServiceConfig } from './config.js';
+import type { AIMonitor } from './ai-monitor.js';
+import type { PrintReportCollector } from './print-report-collector.js';
+import { type PrintQueue, sanitiseStartConfig } from './print-queue.js';
+import { getBuildInfo } from './build-info.js';
+import { printerCameraReport } from './camera-health.js';
+import { getCameraHealth, getSnapshot } from './rest-api.js';
+import {
+  STATUS_NAMES,
+  SUB_STATUS_NAMES,
+  SPEED_MODE_NAMES,
+  EXCEPTION_NAMES,
+  STATUS_POWER_LOSS_RECOVERY,
+  isJobActive,
+  isPaused,
+  mqttPhaseMessage,
+} from '../types.js';
 import { getLogger } from './logger.js';
 import { authorize, extractKey, guardHttp, UNAUTHORIZED_MESSAGE } from './write-auth.js';
 import { printBusyRefusal } from './print-guard.js';
@@ -71,6 +47,16 @@ const txt = (text: string) => ({ content: [{ type: 'text' as const, text }] });
 const err = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 const json = (obj: unknown) => txt(JSON.stringify(obj, null, 2));
 const needConn = (bridge: MqttBridge) => (bridge.isConnected ? null : err('Printer not connected'));
+
+/** Optional service dependencies for composite overview, camera, queue, and report tools. */
+export interface McpDeps {
+  config?: ServiceConfig | null;
+  aiMonitor?: AIMonitor | null;
+  reportCollector?: PrintReportCollector | null;
+  printQueue?: PrintQueue | null;
+  /** Injectable snapshot fetcher for tests; defaults to rest-api `getSnapshot`. */
+  getSnapshotFn?: (config: ServiceConfig) => Promise<Buffer | null>;
+}
 
 /**
  * The scope `handleMcpRequest` grants a request that may write: the right key, or no key
@@ -89,6 +75,26 @@ function canWrite(extra: unknown): boolean {
   const auth = (extra as { authInfo?: AuthInfo } | undefined)?.authInfo;
   return !!auth?.scopes.includes(WRITE_SCOPE);
 }
+
+const slotMapEntrySchema = z.object({
+  t: z.number().int().min(0).max(15).describe('G-code tool index (0-based)'),
+  canvas_id: z.number().int().min(0).max(3).describe('Canvas unit id (0-based)'),
+  tray_id: z.number().int().min(0).max(3).describe('Tray slot id (0-based)'),
+});
+
+const startConfigSchema = z
+  .object({
+    slot_map: z
+      .array(slotMapEntrySchema)
+      .optional()
+      .describe('Map gcode tool indices to Canvas trays'),
+    print_layout: z.enum(['A', 'B']).optional().describe('Build plate side (A or B)'),
+    delay_video: z.boolean().optional().describe('Record timelapse video'),
+    printer_check: z.boolean().optional().describe('Run pre-print check'),
+    bedlevel_force: z.boolean().optional().describe('Force auto bed leveling before print'),
+  })
+  .optional()
+  .describe('Optional start-print configuration (slot mapping, plate side, timelapse, leveling)');
 
 function buildStatusText(store: StateStore): string {
   const s = store.status;
@@ -126,17 +132,145 @@ function buildStatusText(store: StateStore): string {
   return lines.join('\n');
 }
 
-export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServer {
+function buildOverview(store: StateStore, bridge: MqttBridge, deps?: McpDeps) {
+  const s = store.status;
+  const ms = s?.machine_status;
+  const ps = s?.print_status;
+  const gm = s?.gcode_move;
+  const layers = store.layerTimes;
+  const phase = bridge.phase ?? (bridge.isConnected ? 'connected' : 'disconnected');
+  const exc = ms?.exception_status ?? [];
+  const layerAvgSec = layers.length
+    ? Math.round((layers.reduce((acc, l) => acc + l.duration, 0) / layers.length) * 10) / 10
+    : null;
+
+  return {
+    connected: bridge.isConnected,
+    mqtt_phase: phase,
+    mqtt_message: mqttPhaseMessage(phase),
+    build: getBuildInfo(),
+    printer: store.attributes
+      ? {
+          sn: store.attributes.sn || bridge.serialNumber || null,
+          ip: store.attributes.ip || bridge.ip || null,
+          model: store.attributes.machine_model || null,
+          firmware: store.attributes.software_version?.ota_version || null,
+        }
+      : { sn: bridge.serialNumber || null, ip: bridge.ip || null, model: null, firmware: null },
+    state: s
+      ? {
+          status_code: ms?.status ?? null,
+          status: STATUS_NAMES[ms?.status ?? -1] ?? 'Unknown',
+          sub_status_code: ms?.sub_status ?? null,
+          sub_status: ms?.sub_status != null ? (SUB_STATUS_NAMES[ms.sub_status] ?? null) : null,
+          is_job_active: isJobActive(s),
+          is_paused: isPaused(ms?.status, ms?.sub_status),
+          exceptions: exc.map((code: number) => ({
+            code,
+            name: EXCEPTION_NAMES[code] || `Code ${code}`,
+          })),
+        }
+      : null,
+    temperatures: s
+      ? {
+          nozzle: { current: s.extruder?.temperature ?? null, target: s.extruder?.target ?? null },
+          bed: { current: s.heater_bed?.temperature ?? null, target: s.heater_bed?.target ?? null },
+          chamber: s.ztemperature_sensor?.temperature ?? null,
+        }
+      : null,
+    toolhead: s
+      ? {
+          position: gm ? { x: gm.x, y: gm.y, z: gm.z, e: gm.e ?? gm.extruder ?? null } : null,
+          speed_mode: gm ? (SPEED_MODE_NAMES[gm.speed_mode] ?? String(gm.speed_mode)) : null,
+          zone: store.zones.current,
+        }
+      : { position: null, speed_mode: null, zone: store.zones.current },
+    fans: s?.fans
+      ? {
+          part_pct: fanPct(s.fans.fan?.speed ?? 0),
+          aux_pct: fanPct(s.fans.aux_fan?.speed ?? 0),
+          case_pct: fanPct(s.fans.box_fan?.speed ?? 0),
+        }
+      : null,
+    print:
+      ms?.status === 2 && ps
+        ? {
+            filename: ps.filename,
+            progress: ms.progress,
+            current_layer: ps.current_layer,
+            total_layer: ps.total_layer ?? store.fileTotalLayers,
+            elapsed_sec: ps.print_duration,
+            remaining_sec: ps.remaining_time_sec,
+            layer_count: layers.length,
+            layer_avg_sec: layerAvgSec,
+            active_report: deps?.reportCollector?.getActiveSummary() ?? null,
+          }
+        : null,
+    canvas: store.canvas
+      ? {
+          auto_refill: store.canvas.auto_refill,
+          active_canvas_id: store.canvas.active_canvas_id,
+          active_tray_id: store.canvas.active_tray_id,
+          units: store.canvas.canvas_list.map((u) => ({
+            canvas_id: u.canvas_id,
+            connected: u.connected,
+            trays: u.tray_list.map((t) => ({
+              tray_id: t.tray_id,
+              status: t.status,
+              brand: t.brand,
+              type: t.filament_type,
+              name: t.filament_name,
+              color: t.filament_color,
+              min_temp: t.min_nozzle_temp,
+              max_temp: t.max_nozzle_temp,
+            })),
+          })),
+        }
+      : null,
+    filament_usage: store.getFilamentUsageArray(),
+    camera: deps?.config
+      ? getCameraHealth({
+          enabled: deps.config.cameraEnabled,
+          printerReportsCamera: printerCameraReport(bridge.isConnected, s),
+        })
+      : null,
+    ai_monitor: deps?.aiMonitor
+      ? { status: deps.aiMonitor.statusValue, health: deps.aiMonitor.getHealth() }
+      : null,
+    queue: deps?.printQueue ? deps.printQueue.snapshot() : null,
+    recent_events: store.getEventLog().slice(-10),
+  };
+}
+
+/** Issue a read-only MQTT query, using `requestCommand` when available on the bridge. */
+async function queryPrinter(
+  bridge: MqttBridge,
+  method: number,
+  params: Record<string, unknown>,
+  timeoutMs = 5000,
+) {
+  const c = needConn(bridge);
+  if (c) return c;
+  if (typeof bridge.requestCommand === 'function') {
+    const reply = await bridge.requestCommand(method, params, timeoutMs);
+    return reply.ok ? json(reply.result) : err(`Method ${method} failed: ${reply.error}`);
+  }
+  bridge.sendCommand(method, params);
+  return txt(`Query method=${method} sent (bridge has no request-reply support)`);
+}
+
+export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: McpDeps): McpServer {
   const mcp = new McpServer(
-    { name: 'elegoo-cc2', version: '2.0.0' },
+    { name: 'elegoo-cc2', version: '2.1.0' },
     { capabilities: { resources: {}, tools: {} } },
   );
 
   /**
-   * `registerTool` for anything that changes the machine. The gate runs before the
-   * handler — before `needConn`, before any `bridge` call — so a refused call has no
-   * effect at all. The SDK passes `extra` as the LAST argument: `(args, extra)` for a tool
-   * with an `inputSchema`, `(extra)` for one without, which is why it is read from the end.
+   * `registerTool` for anything that changes the machine or local queue. The gate runs
+   * before the handler — before `needConn`, before any `bridge` or `printQueue` call —
+   * so a refused call has no effect at all. The SDK passes `extra` as the LAST argument:
+   * `(args, extra)` for a tool with an `inputSchema`, `(extra)` for one without, which is
+   * why it is read from the end.
    */
   const writeTool: McpServer['registerTool'] = (name, config, cb) => {
     const gated = (async (...a: unknown[]) => {
@@ -232,7 +366,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
                   count: layers.length,
                   avg_sec: layers.length
                     ? Math.round(
-                        (layers.reduce((s, l) => s + l.duration, 0) / layers.length) * 10,
+                        (layers.reduce((acc, l) => acc + l.duration, 0) / layers.length) * 10,
                       ) / 10
                     : null,
                 },
@@ -302,10 +436,19 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
     }),
   );
 
-  // ── Read-only tools ────────────────────────────────────────
+  // ── Read-only tools (18) ───────────────────────────────────
 
   mcp.registerTool('status', { description: 'Get printer status summary' }, async () =>
     txt(buildStatusText(store)),
+  );
+
+  mcp.registerTool(
+    'printer_overview',
+    {
+      description:
+        'Get a single comprehensive operational snapshot (state, pause/job flags, temps, toolhead, active print, CANVAS trays, exceptions, camera/AI health, queue, recent events)',
+    },
+    async () => json(buildOverview(store, bridge, deps)),
   );
 
   mcp.registerTool(
@@ -326,10 +469,25 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
     const s = store.status;
     if (!s) return err('Not connected');
     const ms = s.machine_status;
+    if (ms?.status === STATUS_POWER_LOSS_RECOVERY) {
+      return json({
+        status: STATUS_NAMES[ms.status] ?? 'Power Loss Recovery',
+        sub_status: ms.sub_status ?? null,
+        sub_status_name: ms.sub_status != null ? (SUB_STATUS_NAMES[ms.sub_status] ?? null) : null,
+        is_job_active: true,
+        is_paused: false,
+        filename: s.print_status?.filename ?? null,
+      });
+    }
     if (ms?.status !== 2)
       return txt(`Not printing. Status: ${STATUS_NAMES[ms?.status ?? 0] ?? 'Unknown'}`);
     const ps = s.print_status;
     return json({
+      status: STATUS_NAMES[ms.status] ?? 'Printing',
+      sub_status: ms.sub_status ?? null,
+      sub_status_name: ms.sub_status != null ? (SUB_STATUS_NAMES[ms.sub_status] ?? null) : null,
+      is_job_active: isJobActive(s),
+      is_paused: isPaused(ms.status, ms.sub_status),
       filename: ps?.filename,
       progress: ms.progress,
       current_layer: ps?.current_layer,
@@ -348,11 +506,56 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
   });
 
   mcp.registerTool(
+    'get_file_detail',
+    {
+      description:
+        'Query printer for gcode file metadata (layers, estimated time, filament usage, color_map for slot_map)',
+      inputSchema: {
+        filename: z.string().min(1).describe('Filename on printer storage'),
+        source: z.enum(['local', 'u-disk']).optional().describe('Storage (default local)'),
+      },
+    },
+    async (args) =>
+      queryPrinter(bridge, 1046, {
+        storage_media: args.source ?? 'local',
+        filename: args.filename,
+      }),
+  );
+
+  mcp.registerTool(
+    'storage_info',
+    { description: 'Query printer storage capacity (total, used, free bytes)' },
+    async () => queryPrinter(bridge, 1048, {}),
+  );
+
+  mcp.registerTool(
+    'print_history',
+    {
+      description: 'Query historical print records stored on the printer',
+      inputSchema: {
+        offset: z.number().int().min(0).optional().describe('Start offset (default 0)'),
+        limit: z.number().int().min(1).max(100).optional().describe('Max records (default 20)'),
+      },
+    },
+    async (args) =>
+      queryPrinter(bridge, 1036, {
+        offset: args.offset ?? 0,
+        limit: args.limit ?? 20,
+      }),
+  );
+
+  mcp.registerTool(
     'events',
     {
       description: 'Get recent event log entries',
       inputSchema: {
-        count: z.number().optional().describe('Number of recent events (default 20)'),
+        count: z
+          .number()
+          .int()
+          .min(1)
+          .max(1000)
+          .optional()
+          .describe('Number of recent events (1-1000, default 20)'),
       },
     },
     async (args) => json(store.getEventLog().slice(-(args.count ?? 20))),
@@ -375,12 +578,18 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
     {
       description: 'Get layer time history',
       inputSchema: {
-        last: z.number().optional().describe('Number of recent layers (default all)'),
+        last: z
+          .number()
+          .int()
+          .min(1)
+          .max(10000)
+          .optional()
+          .describe('Number of recent layers (1-10000, default all)'),
       },
     },
     async (args) => {
       const l = store.layerTimes;
-      return json(args.last ? l.slice(-args.last) : l);
+      return json(args.last != null ? l.slice(-args.last) : l);
     },
   );
 
@@ -392,6 +601,87 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
     return store.canvas ? json(store.canvas) : txt('No Canvas data');
   });
 
+  mcp.registerTool(
+    'camera_snapshot',
+    {
+      description:
+        'Capture a live JPEG camera snapshot (returned as image content) and camera health',
+    },
+    async () => {
+      const cfg = deps?.config;
+      if (!cfg) return err('Camera snapshot unavailable (service config not attached)');
+      if (!cfg.cameraEnabled) return err('Camera is disabled (CAMERA_ENABLED=false)');
+      const fetchSnap = deps?.getSnapshotFn ?? getSnapshot;
+      const frame = await fetchSnap(cfg);
+      const health = getCameraHealth({
+        enabled: cfg.cameraEnabled,
+        printerReportsCamera: printerCameraReport(bridge.isConnected, store.status),
+      });
+      if (!frame) {
+        return err(`Could not capture snapshot (camera ${health.state}: ${health.reason})`);
+      }
+      return {
+        content: [
+          { type: 'image' as const, data: frame.toString('base64'), mimeType: 'image/jpeg' },
+          {
+            type: 'text' as const,
+            text: `Captured JPEG snapshot (${frame.byteLength} bytes; camera: ${health.state})`,
+          },
+        ],
+      };
+    },
+  );
+
+  mcp.registerTool(
+    'queue_status',
+    { description: 'Get current print queue items, active job, and hold state' },
+    async () => {
+      if (!deps?.printQueue) return err('Print queue not available');
+      return json(deps.printQueue.snapshot());
+    },
+  );
+
+  mcp.registerTool(
+    'reports_list',
+    {
+      description: 'List saved print reports (newest first) plus the active print summary',
+      inputSchema: {
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe('Max reports to return (1-100, default 20)'),
+      },
+    },
+    async (args) => {
+      if (!deps?.reportCollector) return err('Print reports not available');
+      const reports = await deps.reportCollector.listReports();
+      return json({
+        activePrint: deps.reportCollector.getActiveSummary(),
+        total: reports.length,
+        reports: reports.slice(0, args.limit ?? 20),
+      });
+    },
+  );
+
+  mcp.registerTool(
+    'report_get',
+    {
+      description: 'Get a single saved print report by ID',
+      inputSchema: {
+        id: z.string().min(1).describe('Report ID from reports_list'),
+      },
+    },
+    async (args) => {
+      if (!deps?.reportCollector) return err('Print reports not available');
+      const report = await deps.reportCollector.getReport(args.id);
+      if (!report) return err(`Report not found: ${args.id}`);
+      return json(report);
+    },
+  );
+
   // ── Control tools — every one through writeTool() (ELEG-141) ─
 
   writeTool(
@@ -399,22 +689,16 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
     {
       description: 'Set nozzle and/or bed temperature',
       inputSchema: {
-        nozzle: z.number().optional().describe('Nozzle °C (0-300)'),
-        bed: z.number().optional().describe('Bed °C (0-120)'),
+        nozzle: z.number().min(0).max(300).optional().describe('Nozzle °C (0-300)'),
+        bed: z.number().min(0).max(120).optional().describe('Bed °C (0-120)'),
       },
     },
     async (args) => {
       const c = needConn(bridge);
       if (c) return c;
       const p: Record<string, unknown> = {};
-      if (args.nozzle != null) {
-        if (args.nozzle < 0 || args.nozzle > 300) return err('Nozzle: 0-300°C');
-        p.extruder = args.nozzle;
-      }
-      if (args.bed != null) {
-        if (args.bed < 0 || args.bed > 120) return err('Bed: 0-120°C');
-        p.heater_bed = args.bed;
-      }
+      if (args.nozzle != null) p.extruder = args.nozzle;
+      if (args.bed != null) p.heater_bed = args.bed;
       if (!Object.keys(p).length) return err('Specify nozzle and/or bed');
       // One frame carries both targets, so a mixed request is all or nothing.
       const busy = refuseWhilePrinting('set_temperature', 1028, p);
@@ -430,7 +714,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
       description: 'Set fan speed',
       inputSchema: {
         name: z.enum(['part', 'aux', 'case']).describe('Fan: part, aux, or case'),
-        speed: z.number().describe('Speed 0-100%'),
+        speed: z.number().min(0).max(100).describe('Speed 0-100%'),
       },
     },
     async (args) => {
@@ -438,7 +722,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
       if (c) return c;
       const key = { part: 'fan', aux: 'aux_fan', case: 'box_fan' }[args.name];
       bridge.sendCommand(1030, {
-        [key]: Math.round((Math.max(0, Math.min(100, args.speed)) / 100) * 255),
+        [key]: Math.round((args.speed / 100) * 255),
       });
       return txt(`${args.name} fan → ${args.speed}%`);
     },
@@ -500,7 +784,12 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
       description: 'Jog a single axis',
       inputSchema: {
         axis: z.enum(['x', 'y', 'z']).describe('Axis'),
-        distance: z.number().describe('Distance in mm (negative for reverse)'),
+        distance: z
+          .number()
+          .finite()
+          .min(-300)
+          .max(300)
+          .describe('Distance in mm (-300 to 300; negative for reverse)'),
       },
     },
     async (args) => {
@@ -517,16 +806,26 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
   writeTool(
     'start_print',
     {
-      description: 'Start printing a file',
+      description: 'Start printing a file (optional CANVAS slot_map and print options)',
       inputSchema: {
-        filename: z.string().describe('Filename to print'),
+        filename: z.string().min(1).describe('Filename to print'),
         source: z.enum(['local', 'u-disk']).optional().describe('Storage (default local)'),
+        config: startConfigSchema,
       },
     },
     async (args) => {
       const c = needConn(bridge);
       if (c) return c;
-      bridge.sendCommand(1020, { filename: args.filename, storage_media: args.source ?? 'local' });
+      if (isJobActive(store.status)) {
+        return err('"start_print" refused: Printer already has an active print job.');
+      }
+      const cleanConfig = sanitiseStartConfig(args.config);
+      const payload: Record<string, unknown> = {
+        filename: args.filename,
+        storage_media: args.source ?? 'local',
+        ...(cleanConfig ?? {}),
+      };
+      bridge.sendCommand(1020, payload);
       return txt(`Starting: ${args.filename}`);
     },
   );
@@ -620,14 +919,15 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
     {
       description: 'Delete a file from printer storage',
       inputSchema: {
-        path: z.string().describe('File path (e.g. /model.gcode)'),
+        path: z.string().min(1).describe('File path (e.g. /model.gcode)'),
         source: z.enum(['local', 'u-disk']).optional().describe('Storage (default local)'),
       },
     },
     async (args) => {
       const c = needConn(bridge);
       if (c) return c;
-      bridge.sendCommand(1047, { storage_media: args.source ?? 'local', file_path: args.path });
+      // Method 1047 expects `file_path` as an array of paths (matching src/ui/files.ts).
+      bridge.sendCommand(1047, { storage_media: args.source ?? 'local', file_path: [args.path] });
       return txt(`Deleted: ${args.path}`);
     },
   );
@@ -655,6 +955,95 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
   );
 
   writeTool(
+    'load_tray',
+    {
+      description: 'Load filament from a specific Canvas tray (method 2001)',
+      inputSchema: {
+        canvas_id: z.number().int().min(0).max(3).describe('Canvas unit id (0-3)'),
+        tray_id: z.number().int().min(0).max(3).describe('Tray slot id (0-3)'),
+      },
+    },
+    async (args) => {
+      const c = needConn(bridge);
+      if (c) return c;
+      const p = { canvas_id: args.canvas_id, tray_id: args.tray_id };
+      const busy = refuseWhilePrinting('load_tray', 2001, p);
+      if (busy) return busy;
+      bridge.sendCommand(2001, p);
+      return txt(`Loading Canvas ${args.canvas_id} tray ${args.tray_id}`);
+    },
+  );
+
+  writeTool(
+    'unload_tray',
+    {
+      description: 'Unload filament from a specific Canvas tray (method 2002)',
+      inputSchema: {
+        canvas_id: z.number().int().min(0).max(3).describe('Canvas unit id (0-3)'),
+        tray_id: z.number().int().min(0).max(3).describe('Tray slot id (0-3)'),
+      },
+    },
+    async (args) => {
+      const c = needConn(bridge);
+      if (c) return c;
+      const p = { canvas_id: args.canvas_id, tray_id: args.tray_id };
+      const busy = refuseWhilePrinting('unload_tray', 2002, p);
+      if (busy) return busy;
+      bridge.sendCommand(2002, p);
+      return txt(`Unloading Canvas ${args.canvas_id} tray ${args.tray_id}`);
+    },
+  );
+
+  writeTool(
+    'set_tray_filament',
+    {
+      description:
+        'Configure filament metadata (material, color, temp range) for a Canvas tray (method 2003)',
+      inputSchema: {
+        canvas_id: z.number().int().min(0).max(3).describe('Canvas unit id (0-3)'),
+        tray_id: z.number().int().min(0).max(3).describe('Tray slot id (0-3)'),
+        brand: z.string().min(1).max(64).describe('Filament brand (e.g. Generic, Elegoo)'),
+        filament_type: z
+          .string()
+          .min(1)
+          .max(32)
+          .describe('Material type (e.g. PLA, PETG, ABS, PA6-CF)'),
+        filament_name: z.string().min(1).max(64).describe('Display name (e.g. PLA Basic)'),
+        filament_code: z.string().max(32).optional().describe('Optional filament preset code'),
+        filament_color: z
+          .string()
+          .regex(/^#?[0-9A-Fa-f]{6}$/, 'Expected 6-digit hex color like #FF0000')
+          .describe('Hex color (#RRGGBB)'),
+        filament_min_temp: z.number().int().min(150).max(350).describe('Min nozzle temp °C'),
+        filament_max_temp: z.number().int().min(150).max(350).describe('Max nozzle temp °C'),
+      },
+    },
+    async (args) => {
+      const c = needConn(bridge);
+      if (c) return c;
+      if (args.filament_min_temp > args.filament_max_temp) {
+        return err('filament_min_temp must be <= filament_max_temp');
+      }
+      const color = `#${args.filament_color.replace(/^#/, '').toUpperCase()}`;
+      const p = {
+        canvas_id: args.canvas_id,
+        tray_id: args.tray_id,
+        brand: args.brand,
+        filament_type: args.filament_type,
+        filament_name: args.filament_name,
+        filament_code: args.filament_code ?? '',
+        filament_color: color,
+        filament_min_temp: args.filament_min_temp,
+        filament_max_temp: args.filament_max_temp,
+      };
+      bridge.sendCommand(2003, p);
+      return txt(
+        `Updated Canvas ${args.canvas_id} tray ${args.tray_id}: ${args.brand} ${args.filament_name} (${color})`,
+      );
+    },
+  );
+
+  writeTool(
     'set_auto_refill',
     {
       description: 'Enable/disable Canvas auto-refill',
@@ -667,6 +1056,96 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
       return txt(`Auto-refill ${args.enabled ? 'enabled' : 'disabled'}`);
     },
   );
+
+  // ── Print Queue tools (6 — all writeTool) ──────────────────
+
+  writeTool(
+    'queue_add',
+    {
+      description: 'Append a file to the print queue',
+      inputSchema: {
+        filename: z.string().min(1).describe('Filename to queue'),
+        source: z.enum(['local', 'u-disk']).optional().describe('Storage (default local)'),
+      },
+    },
+    async (args) => {
+      if (!deps?.printQueue) return err('Print queue not available');
+      const res = deps.printQueue.add(args.filename, args.source ?? 'local');
+      return res.ok ? json(res.item) : err(res.message);
+    },
+  );
+
+  writeTool(
+    'queue_remove',
+    {
+      description: 'Remove a queued job by ID',
+      inputSchema: { id: z.string().min(1).describe('Queued item ID') },
+    },
+    async (args) => {
+      if (!deps?.printQueue) return err('Print queue not available');
+      return deps.printQueue.remove(args.id)
+        ? txt(`Removed queue item ${args.id}`)
+        : err(`Queue item not found: ${args.id}`);
+    },
+  );
+
+  writeTool(
+    'queue_move',
+    {
+      description: 'Reorder a queued job to a 0-based index',
+      inputSchema: {
+        id: z.string().min(1).describe('Queued item ID'),
+        index: z.number().int().min(0).describe('Target 0-based index'),
+      },
+    },
+    async (args) => {
+      if (!deps?.printQueue) return err('Print queue not available');
+      return deps.printQueue.move(args.id, args.index)
+        ? txt(`Moved queue item ${args.id} to index ${args.index}`)
+        : err(`Could not move queue item ${args.id}`);
+    },
+  );
+
+  writeTool('queue_clear', { description: 'Empty the waiting print queue' }, async () => {
+    if (!deps?.printQueue) return err('Print queue not available');
+    deps.printQueue.clear();
+    return txt('Print queue cleared');
+  });
+
+  writeTool(
+    'queue_resume',
+    { description: 'Release a queue hold (never starts a print on its own)' },
+    async () => {
+      if (!deps?.printQueue) return err('Print queue not available');
+      deps.printQueue.resume();
+      return txt('Print queue hold released');
+    },
+  );
+
+  writeTool(
+    'queue_start_next',
+    {
+      description: 'Start the head job in the print queue (requires explicit bed_cleared=true)',
+      inputSchema: {
+        bed_cleared: z
+          .literal(true)
+          .describe('Must be true — confirms the build plate is physically clear'),
+        id: z.string().min(1).optional().describe('Expected head item ID (stale check)'),
+        config: startConfigSchema,
+      },
+    },
+    async (args) => {
+      if (!deps?.printQueue) return err('Print queue not available');
+      const res = deps.printQueue.startNext({
+        id: args.id,
+        bedCleared: args.bed_cleared,
+        config: args.config,
+      });
+      return res.ok ? json(res.item) : err(`Queue start refused (${res.code}): ${res.message}`);
+    },
+  );
+
+  // ── Camera & Advanced tools ────────────────────────────────
 
   writeTool(
     'enable_video_stream',
@@ -694,29 +1173,45 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge): McpServe
   writeTool(
     'send_command',
     {
-      description: 'Send raw MQTT command (advanced)',
+      description:
+        'Send raw MQTT command (advanced; optional wait_ms to await printer api_response)',
       inputSchema: {
-        method: z.number().describe('CC2 method code (e.g. 1001, 1028)'),
-        params: z.string().optional().describe('JSON params string (default "{}")'),
+        method: z.number().int().positive().describe('CC2 method code (e.g. 1001, 1028)'),
+        params: z.string().optional().describe('JSON object params string (default "{}")'),
+        wait_ms: z
+          .number()
+          .int()
+          .min(0)
+          .max(15000)
+          .optional()
+          .describe('Optional ms to await api_response (0/omitted = fire-and-forget)'),
       },
     },
     async (args) => {
       const c = needConn(bridge);
       if (c) return c;
-      let p: Record<string, unknown>;
+      let parsed: unknown;
       try {
-        p = JSON.parse(args.params ?? '{}');
+        parsed = JSON.parse(args.params ?? '{}');
       } catch {
         return err('Invalid JSON');
       }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return err('params must be a JSON object');
+      }
+      const p = parsed as Record<string, unknown>;
       const busy = refuseWhilePrinting('send_command', args.method, p);
       if (busy) return busy;
+      if (args.wait_ms && args.wait_ms > 0 && typeof bridge.requestCommand === 'function') {
+        const reply = await bridge.requestCommand(args.method, p, args.wait_ms);
+        return reply.ok ? json(reply.result) : err(`Method ${args.method} failed: ${reply.error}`);
+      }
       bridge.sendCommand(args.method, p);
       return txt(`Sent method=${args.method} params=${JSON.stringify(p)}`);
     },
   );
 
-  log.info('MCP server configured (6 resources, 31 tools)');
+  log.info('MCP server configured (6 resources, 48 tools)');
   return mcp;
 }
 
@@ -740,6 +1235,7 @@ export async function handleMcpRequest(
   store: StateStore,
   bridge: MqttBridge,
   serviceApiKey: string,
+  deps?: McpDeps,
 ): Promise<void> {
   if (!guardHttp(req, res, serviceApiKey, false)) return;
   const scopes = authorize(serviceApiKey, extractKey(req), true) === 'ok' ? [WRITE_SCOPE] : [];
@@ -789,7 +1285,7 @@ export async function handleMcpRequest(
       }
     };
 
-    const mcp = createMcpServer(store, bridge);
+    const mcp = createMcpServer(store, bridge, deps);
     await mcp.connect(transport);
 
     // Handle the current request (the initialize message)
@@ -804,7 +1300,6 @@ export async function handleMcpRequest(
     return;
   }
 
-  // Unsupported method
   res.writeHead(405, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ error: 'Method not allowed' }));
 }
