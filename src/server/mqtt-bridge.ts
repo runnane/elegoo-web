@@ -249,7 +249,17 @@ export class MqttBridge extends EventEmitter {
         this.sendCommand(1001, {}); // GET_ATTRIBUTES
         this.sendCommand(1002, {}); // GET_STATUS
         this.sendCommand(2005, {}); // GET_CANVAS_STATUS
-        this.sendCommand(1044, { storage_media: 'udisk', dir: '', offset: 0, limit: 200 }); // GET_FILE_LIST
+        // No connect-time file listing (ELEG-222). It used to ask 1044 for storage 'udisk'
+        // with dir ''. Measured 2026-11-29 on an idle printer with no USB drive inserted,
+        // one read each over the service's own connection: 'udisk'/'' answered
+        // error_code 0 with no file_list at all (the spelling is not recognised as the USB
+        // drive, and StateStore ignores a reply without a file_list, so it changed
+        // nothing); 'u-disk'/'/' answered error_code 1017 (the real spelling, no drive);
+        // 'local'/'/' answered with the full local listing. So the call was a no-op that
+        // still put an empty reply on every browser's wire. Switching it to 'u-disk'/'/'
+        // would be worse: with a drive it would replace StateStore.files with the drive's
+        // files, and without one broadcast an error. Listings are asked for by whoever
+        // needs one: the Files view when opened, and the precache on idle (ELEG-204/206).
         this.emit('connected', this.sn);
       } else if ((data.code as number) === 3) {
         log.warn('Registration rejected: too many clients (max 2). Will retry every 30s...');
