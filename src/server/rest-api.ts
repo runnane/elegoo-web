@@ -2292,12 +2292,71 @@ function uploadChunk(
   });
 }
 
-/** Stream a timelapse video from the printer, passing Range through so <video> can seek. */
+/**
+ * How long a gated timelapse request may go without an upstream byte before its turn at the
+ * printer download gate is given back (ELEG-212). A paused <video> stops reading, backpressure
+ * stops the upstream, and without this the turn would be held for as long as the tab stays
+ * open. On expiry the upstream request is ENDED (not left open beside the next download) and
+ * the browser's response is destroyed; the video element issues a fresh Range request when the
+ * user resumes or seeks. Below the request's 15 s socket timeout, which bounds the wait for
+ * response headers.
+ */
+export const TIMELAPSE_IDLE_RELEASE_MS = 10_000;
+
+export interface TimelapseProxyOptions {
+  /** Override `TIMELAPSE_IDLE_RELEASE_MS` (tests). */
+  idleMs?: number;
+}
+
+/** Whether a timelapse target reaches the printer's `/download`, and so takes a gate turn. */
+function timelapseHitsDownload(target: TimelapseUpstream | TimelapseDownload): boolean {
+  if ('kind' in target) return true;
+  // An absolute printer URL is passed through as given, so it can name /download as well.
+  return target.path.split('?')[0] === '/download';
+}
+
+/**
+ * Stream a timelapse video from the printer, passing Range through so <video> can seek.
+ *
+ * A request that reaches the printer's `/download` takes a `user` turn at the download gate
+ * first (ELEG-212), one turn per upstream request: a seek or a resume is a new Range request
+ * and queues afresh. The turn is released when that upstream request closes, and the request
+ * is ended after `idleMs` without an upstream byte so a paused video cannot starve other
+ * downloads.
+ */
 export function proxyTimelapseVideo(
   req: IncomingMessage,
   res: ServerResponse,
   config: ServiceConfig,
   target: TimelapseUpstream | TimelapseDownload,
+  options: TimelapseProxyOptions = {},
+): void {
+  if (!timelapseHitsDownload(target)) {
+    streamTimelapse(req, res, config, target, null, 0);
+    return;
+  }
+  const idleMs = options.idleMs ?? TIMELAPSE_IDLE_RELEASE_MS;
+  let clientGone = false;
+  res.on('close', () => {
+    clientGone = true;
+  });
+  void printerDownloadGate.acquire('user').then((release) => {
+    // The browser left (a seek abandons the old request) while this one queued.
+    if (clientGone || res.destroyed) {
+      release();
+      return;
+    }
+    streamTimelapse(req, res, config, target, release, idleMs);
+  });
+}
+
+function streamTimelapse(
+  req: IncomingMessage,
+  res: ServerResponse,
+  config: ServiceConfig,
+  target: TimelapseUpstream | TimelapseDownload,
+  release: ReleaseDownload | null,
+  idleMs: number,
 ): void {
   // A `download` target goes through the printer's authenticated /download endpoint (see
   // buildPrinterDownloadPath for the finding and its provenance). That path carries the
@@ -2352,16 +2411,37 @@ export function proxyTimelapseVideo(
         out['Content-Length'] = String(up.headers['content-length']);
       if (up.headers['content-range']) out['Content-Range'] = String(up.headers['content-range']);
       res.writeHead(status, out);
+      if (release) {
+        armIdle();
+        up.on('data', armIdle);
+      }
       up.pipe(res);
       up.on('error', () => res.destroy());
     },
   );
+
+  // Gated only: no upstream byte for `idleMs` ends the upstream request. Its 'close' below
+  // is the one place the turn is released, so the next download never overlaps this one.
+  let idleTimer: NodeJS.Timeout | null = null;
+  function armIdle(): void {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      log.info(`Timelapse proxy: no bytes for ${idleMs} ms, freeing the printer download turn`);
+      upstream.destroy();
+      res.destroy();
+    }, idleMs);
+  }
+
   upstream.on('error', (err) => {
     log.warn(`Timelapse proxy error: ${err.message}`);
     fail(502, 'Could not fetch video from printer');
   });
   upstream.on('timeout', () => {
     upstream.destroy(new Error('timeout'));
+  });
+  upstream.on('close', () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    release?.();
   });
   res.on('close', () => upstream.destroy());
   upstream.end();

@@ -4,7 +4,9 @@
  * The printer's HTTP server copes badly with concurrent downloads, and the background
  * precache (ELEG-201) serialises only its own. A browser download, `POST /api/files/precache`
  * and the Moonraker file route all reach `/download` too, so every one of them takes a turn
- * here first: at most one printer download is in flight at a time.
+ * here first: at most one printer download is in flight at a time. The timelapse video proxy
+ * takes a turn per upstream request too (ELEG-212), and gives it back after
+ * `TIMELAPSE_IDLE_RELEASE_MS` without bytes so a paused video cannot hold it.
  *
  * Priority: a `user` request waits ahead of every queued `background` one (first come,
  * first served inside a priority). An in-flight download is never aborted or pre-empted —
