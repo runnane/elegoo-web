@@ -141,6 +141,45 @@ function updateCamera(hasCamera: boolean, _printerIp: string): void {
   setPrinterReportsCamera(hasCamera);
 }
 
+/** Where the service resolved the active print's file to; `null` when it could not say. */
+async function fetchFileLocation(name: string): Promise<{ storage: string; path: string } | null> {
+  try {
+    const res = await fetch(`/api/files/location?file=${encodeURIComponent(name)}`);
+    if (!res.ok) return null;
+    const body = (await res.json()) as { storage?: unknown; path?: unknown };
+    if (typeof body.storage !== 'string' || typeof body.path !== 'string' || !body.path)
+      return null;
+    return { storage: body.storage, path: body.path };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ask the printer for the active print's thumbnail (1045) and detail (1046) on the storage the
+ * file is on (ELEG-223). The printer's status names the file and not its storage, so the service
+ * resolves it (ELEG-206's resolver, `GET /api/files/location`). When that is unavailable the
+ * reads go to `local` at the status's name, as they always did. Both are reads.
+ */
+export async function requestActivePrintFile(
+  state: PrinterState,
+  client: CommandSender,
+  name: string,
+  locate: (name: string) => Promise<{ storage: string; path: string } | null> = fetchFileLocation,
+): Promise<void> {
+  lastThumbnailFile = name;
+  const loc = await locate(name);
+  // The print changed while the service was answering: a newer request owns the card.
+  if (lastThumbnailFile !== name) return;
+  const storage = loc?.storage || 'local';
+  // A resolved path is the normal form (no leading slash); keep the status's own spelling
+  // when it names the same file.
+  const path = loc && loc.path !== name.replace(/^\/+/, '') ? loc.path : name;
+  state.thumbnailRequestQueue.push('print');
+  client.sendCommand(1045, { storage_media: storage, file_name: path });
+  client.sendCommand(1046, { storage_media: storage, filename: path });
+}
+
 export function renderDashboard(state: PrinterState, client: CommandSender): void {
   const s = state.status;
   if (!s) return;
@@ -162,9 +201,7 @@ export function renderDashboard(state: PrinterState, client: CommandSender): voi
     state.thumbnail = null;
     state.thumbnailFailed = false;
     state.fileFilamentUsed = null;
-    state.thumbnailRequestQueue.push('print');
-    client.sendCommand(1045, { storage_media: 'local', file_name: ps.filename });
-    client.sendCommand(1046, { storage_media: 'local', filename: ps.filename });
+    void requestActivePrintFile(state, client, ps.filename);
   }
 
   // Show thumbnail
