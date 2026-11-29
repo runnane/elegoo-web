@@ -171,6 +171,9 @@ recreated — about 200 MB and roughly 95 seconds here, and a good deal slower o
 | `AI_INTERVAL` | `60` | Seconds between AI analysis |
 | `AI_ALERT_THRESHOLD` | `3` | Consecutive alerts before notification |
 | `AI_ALERT_COOLDOWN` | `300` | Seconds between alert notifications |
+| `UPDATE_CHECK_ENABLED` | `false` | Opt-in read-only check against GitHub Releases (`GET /api/update` and **Settings → Updates**). Off by default — zero outbound network requests. Never downloads or executes updates |
+| `UPDATE_CHECK_REPO` | `runnane/elegoo-web` | GitHub `owner/repo` queried when `UPDATE_CHECK_ENABLED=true` |
+| `UPDATE_CHECK_INTERVAL_HOURS` | `6` | Cache duration (`1`–`168` hours) between GitHub Releases checks |
 
 ### Volumes
 
@@ -283,6 +286,22 @@ sudo bash contrib/uninstall.sh        # Uninstall
 ```
 
 Web UI: `http://<host>:8088`
+
+### Print-Safe Automatic Updates (Opt-In)
+
+The web service runs sandboxed (`NoNewPrivileges=true`) and never updates or restarts itself from inside the app. If you want unattended nightly updates that **never interrupt an active print**, opt in at the host level:
+
+- **systemd (bare metal / LXC):** pass `--auto-update` when running the installer:
+  ```bash
+  sudo bash contrib/install.sh --auto-update
+  ```
+  This installs `/usr/local/sbin/elegooweb-update` and enables `elegooweb-update.timer` (nightly at `04:00` + up to 15 min jitter). Configuration lives in `/etc/default/elegooweb-update`.
+- **Docker Compose:** schedule `contrib/elegooweb-update.sh` via cron or systemd on the Docker host:
+  ```bash
+  bash contrib/elegooweb-update.sh --mode docker --compose-dir /path/to/compose --url http://127.0.0.1:8088
+  ```
+
+Both modes fail closed: they query `GET /api/health` (`jobActive`, backed by the same `isJobActive` check as the print guard) both before pulling and again immediately before restarting/recreating, skipping cleanly whenever a print is active, paused, awaiting power-loss recovery, or when the service cannot be reached.
 
 ## Project Structure
 

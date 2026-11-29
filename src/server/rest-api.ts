@@ -8,7 +8,8 @@
  *   GET /api/snapshot  — Camera JPEG snapshot (proxied + cached)
  *   GET /api/stream    — MJPEG stream proxy (single upstream, fan-out to all clients)
  *   GET /api/stream/overlay — MJPEG stream with status text overlay
- *   GET /api/health    — Service health check (incl. the deployed build stamp)
+ *   GET /api/health    — Service health check (incl. active job flag and deployed build stamp)
+ *   GET /api/update    — Read-only update availability status (opt-in via UPDATE_CHECK_ENABLED)
  *   GET /api/files/download — Proxy file download from printer
  *   POST /api/files/upload  — Proxy file upload to printer (chunked PUT)
  *   GET /api/timelapse/video?url=<timelapse_url> — Stream a timelapse video from the printer
@@ -32,6 +33,7 @@ import type { PrintQueue } from './print-queue.js';
 import { handlePrintQueueRequest } from './print-queue-routes.js';
 import { generateReportPDF } from './print-report-pdf.js';
 import { getBuildInfo } from './build-info.js';
+import { UpdateChecker } from './update-check.js';
 import { applyCors, corsHeaders } from './cors.js';
 import { guardHttp } from './write-auth.js';
 import { captureLogDir, gcodeCacheDir } from './data-paths.js';
@@ -47,6 +49,7 @@ import {
   SUB_STATUS_NAMES,
   SPEED_MODE_NAMES,
   EXCEPTION_NAMES,
+  isJobActive,
   isPaused,
   mqttPhaseMessage,
 } from '../types.js';
@@ -1109,7 +1112,15 @@ export function createRestRouter(
   /** `/api/printers` — connection presets (ELEG-95); see connection-presets.ts. */
   presetsHandler?: ((req: IncomingMessage, res: ServerResponse) => boolean) | null,
   printQueue?: PrintQueue | null,
+  updateChecker?: UpdateChecker | null,
 ) {
+  const checker =
+    updateChecker ??
+    new UpdateChecker({
+      enabled: config.updateCheckEnabled,
+      repo: config.updateCheckRepo,
+      intervalHours: config.updateCheckIntervalHours,
+    });
   overlayStore = store;
   if (bridge) {
     _bridge = bridge;
@@ -1174,6 +1185,10 @@ export function createRestRouter(
           printerIp: _bridge?.ip ?? null,
           // Whether SERVICE_API_KEY gates writes (ELEG-139). Never the key itself.
           writeAuth: config.serviceApiKey ? 'enabled' : 'disabled',
+          // Whether a print job is currently active, paused, or awaiting power-loss
+          // recovery (canonical `isJobActive`). Host updaters use this to avoid
+          // restarting mid-print.
+          jobActive: isJobActive(store.status),
           // The camera's state from evidence, with the reason (ELEG-178). Reading it
           // never touches the camera: no probe, the firmware has few client slots.
           camera: currentCameraHealth(config, store),
@@ -1183,6 +1198,16 @@ export function createRestRouter(
           build: getBuildInfo(),
         }),
       );
+      return;
+    }
+
+    if ((req.method || 'GET') === 'GET' && url.split('?')[0] === '/api/update') {
+      const qIdx = url.indexOf('?');
+      const force = qIdx >= 0 && new URLSearchParams(url.slice(qIdx + 1)).get('refresh') === '1';
+      void checker.getStatus({ force }).then((status) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(status));
+      });
       return;
     }
 

@@ -15,6 +15,7 @@ import { mountPrinterPresets } from './printer-presets';
 import { syncMobileNavWithTab, tagMobileCards } from './mobile-nav';
 import { syncTabHash } from './tab-route';
 import { API_KEY_SECTION, apiWrite, getApiKey, setApiKey } from './api-key';
+import { loadUpdateStatus } from './update-status';
 
 const STORAGE_KEY = 'elegoo-web-card-layout';
 
@@ -300,6 +301,14 @@ function buildSettingsHTML(content: HTMLElement): void {
         <div class="settings-hint">Loading...</div>
       </div>
     </section>
+
+    <section class="settings-section">
+      <h3>Updates</h3>
+      <p class="settings-hint">Read-only check against GitHub releases. Updates are never installed from inside the web app &mdash; use <code>contrib/elegooweb-update.sh</code> (or <code>docker compose pull &amp;&amp; docker compose up -d</code>) on the host, which skips restarts while a print is active.</p>
+      <div id="settings-update-status">
+        <div class="settings-hint">Loading...</div>
+      </div>
+    </section>
   `;
 
   const presetsRoot = document.getElementById('settings-printer-presets');
@@ -524,6 +533,9 @@ function buildSettingsHTML(content: HTMLElement): void {
   loadTelegramStatus();
   // Load AI label configs
   loadAILabels();
+  // Load read-only update status
+  const updateRoot = $('settings-update-status');
+  if (updateRoot) void loadUpdateStatus(updateRoot);
 }
 
 async function loadTelegramStatus(): Promise<void> {
