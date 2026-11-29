@@ -18,7 +18,7 @@
 import type { ClientRequest, IncomingMessage, ServerResponse } from 'http';
 import { request as httpRequest } from 'http';
 import { createHash } from 'crypto';
-import { writeFile, readdir, readFile, mkdir, stat, unlink, rename } from 'fs/promises';
+import { writeFile, readdir, readFile, mkdir, stat, unlink, rename, utimes } from 'fs/promises';
 import { createReadStream, createWriteStream, existsSync } from 'fs';
 import { join, resolve, extname } from 'path';
 import { PassThrough } from 'stream';
@@ -85,7 +85,7 @@ let activeCapture: { file: string } | null = null;
 // ── Gcode file cache ────────────────────────────────────────────
 // Path helpers live in data-paths.ts so DATA_DIR is honoured — this used to be
 // join(process.cwd(), 'data', 'gcode-cache'), which ignored it (ELEG-70).
-const GCODE_CACHE_MAX = 10; // keep at most N cached files
+export const GCODE_CACHE_MAX = 10; // keep at most N cached files
 
 // Keyed by printer identity as well as file name (ELEG-105) — two presets
 // routinely hold a same-named file (a slicer's default export name) with
@@ -127,6 +127,31 @@ async function getCachedGcode(fileName: string, config: ServiceConfig): Promise<
     /* not cached */
   }
   return null;
+}
+
+/** Whether `fileName` is already in the gcode cache for the active printer (ELEG-201). */
+export async function isGcodeCached(fileName: string, config: ServiceConfig): Promise<boolean> {
+  return (await getCachedGcode(fileName, config)) !== null;
+}
+
+/**
+ * Give the cached copies of `oldestFirst` strictly increasing mtimes, one second apart,
+ * ending now (ELEG-201). `evictOldCache` drops the oldest mtime, so this makes eviction
+ * follow the printer's file order rather than the order the files happened to download in.
+ * A name that is not cached is skipped.
+ */
+export async function restampGcodeCache(
+  oldestFirst: readonly string[],
+  config: ServiceConfig,
+): Promise<void> {
+  const now = Date.now() / 1000;
+  await Promise.all(
+    oldestFirst.map(async (name, i) => {
+      const t = now - (oldestFirst.length - 1 - i);
+      const p = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, name));
+      await utimes(p, t, t).catch(() => {});
+    }),
+  );
 }
 
 async function evictOldCache(): Promise<void> {
@@ -359,18 +384,10 @@ export async function handleFileDownload(
 }
 
 /**
- * Pre-download a gcode file to cache in the background.
- * Called on print start so the preview can be served from cache
- * instead of hitting the printer while it's busy printing.
- */
-export function precacheGcode(fileName: string, config: ServiceConfig, source = 'local'): void {
-  // Fire and forget — errors are logged but don't affect the caller
-  void precacheGcodeAsync(fileName, config, source);
-}
-
-/**
  * Pre-download a gcode file to cache. Returns a promise that resolves
- * with { ok, cached, size } when done.
+ * with { ok, cached, size } when done. The background precache (`gcode-precache.ts`,
+ * ELEG-201) drives this one file at a time while the printer is idle, because the
+ * printer does not serve `/download` mid-print (ELEG-136).
  */
 export async function precacheGcodeAsync(
   fileName: string,

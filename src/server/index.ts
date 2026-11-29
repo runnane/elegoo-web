@@ -14,7 +14,15 @@ import { loadConfig } from './config.js';
 import { MqttBridge } from './mqtt-bridge.js';
 import { StateStore } from './state-store.js';
 import { WebSocketTransport } from './ws-transport.js';
-import { createRestRouter, precacheGcode, resetCameraForPrinterSwitch } from './rest-api.js';
+import {
+  createRestRouter,
+  GCODE_CACHE_MAX,
+  isGcodeCached,
+  precacheGcodeAsync,
+  resetCameraForPrinterSwitch,
+  restampGcodeCache,
+} from './rest-api.js';
+import { GcodePrecacher, PRECACHE_LIST_PARAMS } from './gcode-precache.js';
 import { handleMcpRequest } from './mcp-server.js';
 import { createOctoPrintRouter } from './octoprint-compat.js';
 import { createMoonrakerRouter } from './moonraker-compat.js';
@@ -119,11 +127,30 @@ bridge.setCommandGuard((method, params) => printBusyRefusal(method, params, stor
 // --- Print Queue (ELEG-35) — holds the list; every start is a human's explicit request ---
 const printQueue = new PrintQueue(store, bridge, printQueueFile());
 
-// Pre-download gcode to cache when a print starts so the preview
-// can be served from cache instead of hitting the busy printer
+// --- Gcode precache (ELEG-201) — fill the cache while idle; the printer will not serve
+// /download mid-print (ELEG-136). Reads only: a 1044 listing and a download, one at a time.
+const precacher = new GcodePrecacher({
+  status: () => store.status,
+  isCached: (name) => isGcodeCached(name, config),
+  download: (name) => precacheGcodeAsync(name, config),
+  requestList: () => bridge.sendCommand(1044, { ...PRECACHE_LIST_PARAMS }),
+  restamp: (oldestFirst) => restampGcodeCache(oldestFirst, config),
+  max: GCODE_CACHE_MAX,
+  log: getLogger('Precache'),
+});
+store.on('raw', (entry: { direction: string; data: unknown }) => {
+  if (entry.direction === 'sent') precacher.onSent(entry.data);
+});
+store.on('response', (method: number, data: unknown) => {
+  void precacher.onResponse(method, data);
+  if (method === 1002) precacher.onStatus();
+});
+store.on('status', () => precacher.onStatus());
 store.on('print_event', (event: { type: string; filename?: string }) => {
-  if (event.type === 'print_started' && event.filename) {
-    precacheGcode(event.filename, config);
+  if (event.type === 'connected') precacher.onConnected();
+  // The print-start precache stays as a fallback, skipped when the printer is printing.
+  if (event.type === 'print_started' && event.filename && event.filename !== 'unknown') {
+    precacher.requestOnPrintStart(event.filename);
   }
 });
 
@@ -157,6 +184,7 @@ const presetsDeps: PresetsRouteDeps = {
   afterSwitch: (p) => {
     applyActivePrinter(p);
     resetCameraForPrinterSwitch(config);
+    precacher.reset();
     // The queue's items, active job and hold all describe the printer that was active
     // when they were made — none of that carries over to the new one (ELEG-107).
     printQueue.resetForPrinterSwitch();
