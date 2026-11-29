@@ -281,6 +281,12 @@ const wsTransport = new WebSocketTransport(httpServer, store, bridge, config);
 // Provide service references for status panel
 wsTransport.setServices({ telegram, aiMonitor });
 
+// The precacher's own local-root listing (ELEG-204) must not reach browsers: it would
+// replace a Files view that is showing a USB drive or a subfolder.
+wsTransport.setInternalResponseFilter(
+  (method, data) => Number(method) === 1044 && precacher.owns(data?.id),
+);
+
 // Push print queue changes to browsers rather than having the card poll.
 printQueue.on('change', (queue: unknown) => {
   wsTransport.broadcast({ type: 'print_queue', queue });

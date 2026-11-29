@@ -120,6 +120,8 @@ export class GcodePrecacher {
   private queue: QueueItem[] = [];
   private readonly attempted = new Set<string>();
   private readonly pendingLists: number[] = [];
+  /** Ids of our own listings, kept after the reply for `owns` (ELEG-204). */
+  private readonly ownedLists: number[] = [];
   /** The newest `max` gcode names of the latest listing, newest first. */
   private latestTop: string[] = [];
   private running = false;
@@ -161,6 +163,18 @@ export class GcodePrecacher {
     if (!listsLocalRoot(m.params)) return;
     this.pendingLists.push(m.id);
     if (this.pendingLists.length > MAX_PENDING_LISTS) this.pendingLists.shift();
+    this.ownedLists.push(m.id);
+    if (this.ownedLists.length > MAX_PENDING_LISTS) this.ownedLists.shift();
+  }
+
+  /**
+   * Whether this id is a local-root listing the service itself asked for (ELEG-204). Unlike
+   * `pendingLists` it survives the reply, so a listener that runs after `onResponse` — the
+   * `/ws` transport — still sees it. Browsers must not receive that reply: the Files view
+   * would be replaced by the local root while the user is browsing a USB drive or subfolder.
+   */
+  owns(id: unknown): boolean {
+    return typeof id === 'number' && this.ownedLists.includes(id);
   }
 
   /**
@@ -228,6 +242,7 @@ export class GcodePrecacher {
     this.queue = [];
     this.attempted.clear();
     this.pendingLists.length = 0;
+    this.ownedLists.length = 0;
     this.latestTop = [];
     this.lastMachineStatus = undefined;
   }
