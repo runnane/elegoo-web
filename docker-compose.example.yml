@@ -63,6 +63,7 @@ services:
       # Option B: Per-directory host paths (uncomment and remove Option A)
       # - ./data/reports:/app/data/reports          # Print reports + snapshots
       # - ./data/gcode-cache:/app/data/gcode-cache  # Downloaded gcode files
+      # - ./data/gcode-cache-meta:/app/data/gcode-cache-meta  # Which version each cached file is
       # - ./data/logs:/app/data/logs                # MQTT capture logs
       #
       # Directories only. Do NOT bind the individual files (state.json,

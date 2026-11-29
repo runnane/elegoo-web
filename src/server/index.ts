@@ -22,6 +22,7 @@ import {
   resetCameraForPrinterSwitch,
   restampGcodeCache,
 } from './rest-api.js';
+import { recordListing } from './gcode-freshness.js';
 import { GcodePrecacher, PRECACHE_LIST_PARAMS } from './gcode-precache.js';
 import { handleMcpRequest } from './mcp-server.js';
 import { createOctoPrintRouter } from './octoprint-compat.js';
@@ -132,6 +133,8 @@ const printQueue = new PrintQueue(store, bridge, printQueueFile());
 const precacher = new GcodePrecacher({
   status: () => store.status,
   isCached: (name) => isGcodeCached(name, config),
+  // The only feed of the cache's freshness check (ELEG-207): local-root listings alone.
+  onListing: (files) => recordListing(config.printerIp, files),
   download: (name) => precacheGcodeAsync(name, config, 'local', 'background'),
   requestList: () => bridge.sendCommand(1044, { ...PRECACHE_LIST_PARAMS }),
   restamp: (oldestFirst) => restampGcodeCache(oldestFirst, config),

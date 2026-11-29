@@ -20,7 +20,7 @@ import { request as httpRequest } from 'http';
 import { createHash } from 'crypto';
 import { writeFile, readdir, readFile, mkdir, stat, unlink, rename, utimes } from 'fs/promises';
 import { createReadStream, createWriteStream, existsSync } from 'fs';
-import { join, resolve, extname } from 'path';
+import { basename, join, resolve, extname } from 'path';
 import { PassThrough } from 'stream';
 import sharp from 'sharp';
 import type { StateStore } from './state-store.js';
@@ -35,6 +35,13 @@ import { getBuildInfo } from './build-info.js';
 import { applyCors, corsHeaders } from './cors.js';
 import { guardHttp } from './write-auth.js';
 import { captureLogDir, gcodeCacheDir } from './data-paths.js';
+import {
+  isCachedFresh,
+  listedStamp,
+  recordDownloaded,
+  removeCachedSource,
+  writeCachedSource,
+} from './gcode-freshness.js';
 import { getLogger } from './logger.js';
 import {
   printerDownloadGate,
@@ -115,8 +122,14 @@ export async function cacheGcodeBuffer(
 ): Promise<void> {
   try {
     await ensureCacheDir();
-    const cachePath = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, fileName));
+    const key = gcodeCacheKey(config.printerIp, fileName);
+    const cachePath = join(gcodeCacheDir(), key);
     await writeFile(cachePath, data);
+    // These bytes replace whatever the listing reports now; the next listing that
+    // differs is this upload arriving, and is adopted (ELEG-207).
+    await writeCachedSource(key, {
+      uploadedOver: listedStamp(config.printerIp, fileName) ?? null,
+    });
     await evictOldCache();
     log.info(`Cached uploaded gcode: ${fileName} (${data.length} bytes)`);
   } catch (err) {
@@ -124,18 +137,30 @@ export async function cacheGcodeBuffer(
   }
 }
 
+/**
+ * The cached copy of `fileName`, or null when there is none or it is stale — the printer's
+ * latest listing reports a different version of that name than the one cached (ELEG-207).
+ * Every cache read goes through here: the download proxy (before and after its gate
+ * wait), `precacheGcodeAsync` (likewise) and the idle precacher's `isCached`.
+ */
 async function getCachedGcode(fileName: string, config: ServiceConfig): Promise<string | null> {
   try {
-    const cached = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, fileName));
+    const key = gcodeCacheKey(config.printerIp, fileName);
+    const cached = join(gcodeCacheDir(), key);
     const s = await stat(cached);
-    if (s.size > 0) return cached;
+    if (s.size === 0) return null;
+    if (!(await isCachedFresh(config.printerIp, fileName, key))) {
+      log.info(`Gcode cache: ${fileName} changed on the printer since it was cached, refetching`);
+      return null;
+    }
+    return cached;
   } catch {
     /* not cached */
   }
   return null;
 }
 
-/** Whether `fileName` is already in the gcode cache for the active printer (ELEG-201). */
+/** Whether `fileName` is in the gcode cache for the active printer, and current (ELEG-201, ELEG-207). */
 export async function isGcodeCached(fileName: string, config: ServiceConfig): Promise<boolean> {
   return (await getCachedGcode(fileName, config)) !== null;
 }
@@ -173,7 +198,12 @@ async function evictOldCache(): Promise<void> {
     );
     entries.sort((a, b) => a.mtime - b.mtime);
     const toRemove = entries.slice(0, entries.length - GCODE_CACHE_MAX);
-    await Promise.all(toRemove.map((e) => unlink(e.path).catch(() => {})));
+    await Promise.all(
+      toRemove.map(async (e) => {
+        await unlink(e.path).catch(() => {});
+        await removeCachedSource(basename(e.path));
+      }),
+    );
   } catch {
     /* ignore */
   }
@@ -289,6 +319,8 @@ export async function handleFileDownload(
   };
   const dlPath = pathMap[source] ?? '/download';
   log.info(`Download proxy: ${fileName} from ${dlPath}`);
+  // The version being fetched, captured before the bytes start (ELEG-207).
+  const sourceStamp = listedStamp(config.printerIp, fileName);
 
   let failed = false;
   let discardPartial: (() => void) | null = null;
@@ -355,7 +387,8 @@ export async function handleFileDownload(
       // `.part` name and only renamed into place once the whole body arrived, so a
       // partial file can never be served from the cache.
       if (isGcode) {
-        const cachePath = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, fileName));
+        const cacheKey = gcodeCacheKey(config.printerIp, fileName);
+        const cachePath = join(gcodeCacheDir(), cacheKey);
         const partPath = `${cachePath}.part`;
         const cacheStream = createWriteStream(partPath);
         const tee = new PassThrough();
@@ -372,7 +405,8 @@ export async function handleFileDownload(
         cacheStream.on('finish', () => {
           if (failed || !proxyRes.complete) return;
           rename(partPath, cachePath)
-            .then(() => {
+            .then(async () => {
+              await recordDownloaded(cacheKey, sourceStamp);
               evictOldCache().catch(() => {});
               log.info(`Cached gcode: ${fileName}`);
             })
@@ -445,7 +479,10 @@ export async function precacheGcodeAsync(
     const dlPath = pathMap[source] ?? '/download';
     log.info(`Precache: downloading ${fileName} from ${dlPath}`);
 
-    const cachePath = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, fileName));
+    const cacheKey = gcodeCacheKey(config.printerIp, fileName);
+    const cachePath = join(gcodeCacheDir(), cacheKey);
+    // The version being fetched, captured before the bytes start (ELEG-207).
+    const sourceStamp = listedStamp(config.printerIp, fileName);
 
     const size = await new Promise<number>((resolve, reject) => {
       const proxyReq = httpRequest(
@@ -486,7 +523,8 @@ export async function precacheGcodeAsync(
           cacheStream.on('finish', () => {
             if (failed || !proxyRes.complete) return;
             rename(partPath, cachePath)
-              .then(() => {
+              .then(async () => {
+                await recordDownloaded(cacheKey, sourceStamp);
                 evictOldCache().catch(() => {});
                 log.info(`Precache: cached ${fileName} (${bytes} bytes)`);
                 resolve(bytes);

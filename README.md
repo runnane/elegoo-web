@@ -183,6 +183,7 @@ All persistent data lives under `/app/data` inside the container:
 | `/app/data/moonraker-db.json` | Moonraker compatibility database |
 | `/app/data/reports/` | Print reports with snapshots and PDFs |
 | `/app/data/gcode-cache/` | Downloaded gcode files for 3D preview |
+| `/app/data/gcode-cache-meta/` | Which printer file version each cached gcode file is, so a re-sliced file under the same name is fetched again |
 | `/app/data/logs/` | MQTT capture logs (from debug panel) |
 
 ### Ports

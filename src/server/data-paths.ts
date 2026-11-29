@@ -54,6 +54,15 @@ export function gcodeCacheDir(): string {
 }
 
 /**
+ * What printer listing each cached gcode file was downloaded from (ELEG-207), one
+ * `<cache key>.json` per cached file. A sibling of `gcodeCacheDir()`, not inside it: the
+ * cache's eviction counts every entry of that directory against its cap.
+ */
+export function gcodeCacheMetaDir(): string {
+  return join(dataDir, 'gcode-cache-meta');
+}
+
+/**
  * Where `POST /api/debug/capture` writes, and where the capture list and reader look.
  * The same directory `initLogger` writes `service.log` into — deliberately, since both
  * are diagnostics a user is told to go and fetch.
