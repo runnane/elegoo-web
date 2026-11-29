@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events';
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { StateStore } from '../state-store.js';
 import type { MqttBridge } from '../mqtt-bridge.js';
@@ -435,6 +435,60 @@ describe('queryObjects — print_stats.state: CC2 machine_status/sub_status → 
     s.fileTotalLayers = 321;
     const info = queryObjects(s, { print_stats: null }).print_stats.info as { total_layer: number };
     expect(info.total_layer).toBe(321);
+  });
+});
+
+/** A request whose body is delivered on the next tick, as the router's readBody expects. */
+function bodyReq(url: string, method: string, body: string): IncomingMessage {
+  const req = new EventEmitter() as unknown as IncomingMessage;
+  Object.assign(req, { url, method, headers: {} });
+  process.nextTick(() => {
+    req.emit('data', Buffer.from(body));
+    req.emit('end');
+  });
+  return req;
+}
+
+describe('createMoonrakerRouter — POST /printer/print/start sends 1020 with the printer-recognised USB spelling (ELEG-225)', () => {
+  function captureBridge(): { bridge: MqttBridge; sent: Array<[number, unknown]> } {
+    const sent: Array<[number, unknown]> = [];
+    const bridge = {
+      isConnected: true,
+      sendCommand: (m: number, p: unknown) => {
+        sent.push([m, p]);
+      },
+    } as unknown as MqttBridge;
+    return { bridge, sent };
+  }
+
+  it("query-string filename: storage_media is 'u-disk' (ELEG-222 measured 'udisk' unrecognised)", () => {
+    const { bridge, sent } = captureBridge();
+    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig());
+    const { res } = fakeRes();
+    router(fakeReq('/moonraker/printer/print/start?filename=part.gcode', 'POST'), res);
+    expect(sent).toEqual([[1020, { filename: 'part.gcode', storage_media: 'u-disk' }]]);
+  });
+
+  it("JSON-body filename: storage_media is 'u-disk'", async () => {
+    const { bridge, sent } = captureBridge();
+    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig());
+    const { res } = fakeRes();
+    router(
+      bodyReq('/moonraker/printer/print/start', 'POST', '{"filename":"models/part.gcode"}'),
+      res,
+    );
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent).toEqual([[1020, { filename: 'models/part.gcode', storage_media: 'u-disk' }]]);
+  });
+
+  it('control: pause carries no storage_media, and a JSON start without a filename sends nothing', async () => {
+    const { bridge, sent } = captureBridge();
+    const router = createMoonrakerRouter(makeStore(), bridge, stubConfig());
+    router(fakeReq('/moonraker/printer/print/pause', 'POST'), fakeRes().res);
+    const b = fakeRes();
+    router(bodyReq('/moonraker/printer/print/start', 'POST', '{}'), b.res);
+    await vi.waitFor(() => expect(b.status()).not.toBe(0));
+    expect(sent).toEqual([[1021, {}]]);
   });
 });
 
