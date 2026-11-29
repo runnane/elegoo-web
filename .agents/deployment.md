@@ -178,6 +178,11 @@ docker inspect elegoo-web --format '{{.State.StartedAt}}'   # did it actually re
 docker logs elegoo-web --tail 30                             # startup banner: build, printer, ports, AI/Telegram state
 ```
 
+`jobActive` is in the same body (ELEG-215): `true` while a print job owns the machine
+(printing, paused, power-loss recovery), `false` when idle, and `null` while the printer's
+state is unknown (fresh boot before the first status, or a disconnect). A wrapper that is
+about to restart the service should treat `null` as busy, not idle.
+
 Two fields in there carry the whole check:
 
 - **`build.commit`** answers "is my change live?" for a CI-built image — compare it
