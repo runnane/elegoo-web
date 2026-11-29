@@ -9,6 +9,7 @@
  *   GET /api/stream    — MJPEG stream proxy (single upstream, fan-out to all clients)
  *   GET /api/stream/overlay — MJPEG stream with status text overlay
  *   GET /api/health    — Service health check (incl. the deployed build stamp)
+ *   GET /api/update    — Read-only update availability (opt-in via UPDATE_CHECK_ENABLED)
  *   GET /api/files/download — Proxy file download from printer
  *   POST /api/files/upload  — Proxy file upload to printer (chunked PUT)
  *   GET /api/timelapse/video?url=<timelapse_url> — Stream a timelapse video from the printer
@@ -32,6 +33,7 @@ import type { PrintQueue } from './print-queue.js';
 import { handlePrintQueueRequest } from './print-queue-routes.js';
 import { generateReportPDF } from './print-report-pdf.js';
 import { getBuildInfo } from './build-info.js';
+import { disabledUpdateStatus, type UpdateChecker } from './update-check.js';
 import { applyCors, corsHeaders } from './cors.js';
 import { guardHttp } from './write-auth.js';
 import { captureLogDir, gcodeCacheDir } from './data-paths.js';
@@ -1145,6 +1147,11 @@ export function createRestRouter(
   /** `/api/printers` — connection presets (ELEG-95); see connection-presets.ts. */
   presetsHandler?: ((req: IncomingMessage, res: ServerResponse) => boolean) | null,
   printQueue?: PrintQueue | null,
+  /**
+   * `/api/update` (ELEG-216). `index.ts` builds the one checker; `null` or omitted means
+   * the route answers "disabled". There is deliberately no fallback construction here.
+   */
+  updateChecker?: UpdateChecker | null,
 ) {
   overlayStore = store;
   if (bridge) {
@@ -1185,6 +1192,21 @@ export function createRestRouter(
 
     // Print queue (ELEG-35) — after the CORS block so it gets the same policy.
     if (printQueue && handlePrintQueueRequest(req, res, printQueue)) return;
+
+    // Read-only update availability (ELEG-216). After the CORS block and guardHttp, so it
+    // is an open read like the other GETs and a wrong API key is still a 401.
+    if ((req.method || 'GET') === 'GET' && url.split('?')[0] === '/api/update') {
+      const qIdx = url.indexOf('?');
+      const force = qIdx >= 0 && new URLSearchParams(url.slice(qIdx + 1)).get('refresh') === '1';
+      const status = updateChecker
+        ? updateChecker.getStatus({ force })
+        : Promise.resolve(disabledUpdateStatus(config.updateCheckRepo));
+      void status.then((body) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(body));
+      });
+      return;
+    }
 
     if (url === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });

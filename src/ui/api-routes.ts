@@ -28,6 +28,11 @@ export const REST_ROUTES: readonly ApiRoute[] = [
     '/api/health',
     'Service health check (MQTT status, camera state with its reason, deployed build, jobActive: true/false, or null while printer state is unknown — treat null as busy)',
   ),
+  r(
+    'GET',
+    '/api/update',
+    'Read-only update availability against GitHub Releases (opt-in via UPDATE_CHECK_ENABLED; ?refresh=1, capped at one fetch per 60 s)',
+  ),
   r('GET', '/api/status', 'Full printer state (attributes, status, canvas, files)'),
   r('GET', '/api/snapshot', 'JPEG camera snapshot'),
   r('GET', '/api/stream', 'MJPEG camera stream proxy'),

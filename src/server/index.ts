@@ -22,6 +22,7 @@ import {
   resetCameraForPrinterSwitch,
   restampGcodeCache,
 } from './rest-api.js';
+import { UpdateChecker, resolveRunningVersion } from './update-check.js';
 import { GcodePrecacher, PRECACHE_LIST_PARAMS } from './gcode-precache.js';
 import { handleMcpRequest } from './mcp-server.js';
 import { createOctoPrintRouter } from './octoprint-compat.js';
@@ -192,6 +193,16 @@ const presetsDeps: PresetsRouteDeps = {
   },
 };
 
+// The one update checker (ELEG-216). Zero outbound requests unless UPDATE_CHECK_ENABLED=true.
+const { comparedVersion, versionLabel } = resolveRunningVersion();
+const updateChecker = new UpdateChecker({
+  enabled: config.updateCheckEnabled,
+  repo: config.updateCheckRepo,
+  intervalHours: config.updateCheckIntervalHours,
+  comparedVersion,
+  versionLabel,
+});
+
 // --- HTTP Server ---
 const restHandler = createRestRouter(
   store,
@@ -201,6 +212,7 @@ const restHandler = createRestRouter(
   bridge,
   (req, res) => handlePresetsRequest(req, res, presetsDeps),
   printQueue,
+  updateChecker,
 );
 const octoPrintHandler = createOctoPrintRouter(store, bridge, config);
 const moonrakerHandler = createMoonrakerRouter(store, bridge, config);

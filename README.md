@@ -171,6 +171,9 @@ recreated — about 200 MB and roughly 95 seconds here, and a good deal slower o
 | `AI_INTERVAL` | `60` | Seconds between AI analysis |
 | `AI_ALERT_THRESHOLD` | `3` | Consecutive alerts before notification |
 | `AI_ALERT_COOLDOWN` | `300` | Seconds between alert notifications |
+| `UPDATE_CHECK_ENABLED` | `false` | Opt-in read-only check against GitHub Releases (`GET /api/update`). Exactly `true` enables it. Off by default: zero outbound network requests. Sends only a fixed `User-Agent`, nothing identifying the install or the printer. Never downloads or installs anything |
+| `UPDATE_CHECK_REPO` | `runnane/elegoo-web` | GitHub `owner/repo` queried when `UPDATE_CHECK_ENABLED=true`. Anything that is not `owner/repo` fails boot |
+| `UPDATE_CHECK_INTERVAL_HOURS` | `6` | Cache duration between GitHub checks, integer `1`-`168`. `?refresh=1` is capped at one fetch per 60 s. Anything else fails boot |
 
 ### Volumes
 

@@ -2,6 +2,11 @@ import 'dotenv/config';
 import { CONNECTION_PRESETS_API_ENV } from '../types.js';
 import { parseAllowedChatIds } from './allowlist.js';
 import { type CorsPolicy, parseCorsPolicy } from './cors.js';
+import {
+  DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+  DEFAULT_UPDATE_CHECK_REPO,
+  isValidGithubRepo,
+} from './update-check.js';
 
 export interface ServiceConfig {
   // Printer
@@ -75,6 +80,11 @@ export interface ServiceConfig {
   aiIntervalSec: number;
   aiAlertThreshold: number;
   aiAlertCooldownSec: number;
+
+  // Read-only update availability check (opt-in; zero outbound traffic when false)
+  updateCheckEnabled: boolean;
+  updateCheckRepo: string;
+  updateCheckIntervalHours: number;
 }
 
 function env(key: string, fallback = ''): string {
@@ -200,6 +210,28 @@ export function loadConfig(): ServiceConfig {
 
   const serviceApiKey = parseServiceApiKey(process.env.SERVICE_API_KEY);
 
+  const updateCheckEnabled = env('UPDATE_CHECK_ENABLED') === 'true';
+  const updateCheckRepo = env('UPDATE_CHECK_REPO', DEFAULT_UPDATE_CHECK_REPO).trim();
+  if (!isValidGithubRepo(updateCheckRepo)) {
+    throw new Error(
+      `Invalid UPDATE_CHECK_REPO: "${updateCheckRepo}" (expected GitHub "owner/repo")`,
+    );
+  }
+  const rawUpdateHours = env(
+    'UPDATE_CHECK_INTERVAL_HOURS',
+    String(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS),
+  );
+  const updateCheckIntervalHours = Number(rawUpdateHours);
+  if (
+    !Number.isInteger(updateCheckIntervalHours) ||
+    updateCheckIntervalHours < 1 ||
+    updateCheckIntervalHours > 168
+  ) {
+    throw new Error(
+      `Invalid UPDATE_CHECK_INTERVAL_HOURS: "${rawUpdateHours}" (must be an integer 1-168)`,
+    );
+  }
+
   return {
     printerIp,
     printerPassword: env('PRINTER_PASSWORD', '123456'),
@@ -241,5 +273,10 @@ export function loadConfig(): ServiceConfig {
     aiIntervalSec: parseInt(env('AI_INTERVAL', '60'), 10) || 60,
     aiAlertThreshold: parseInt(env('AI_ALERT_THRESHOLD', '3'), 10) || 3,
     aiAlertCooldownSec: parseInt(env('AI_ALERT_COOLDOWN', '300'), 10) || 300,
+
+    // Read-only update availability check
+    updateCheckEnabled,
+    updateCheckRepo,
+    updateCheckIntervalHours,
   };
 }
