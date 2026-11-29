@@ -1699,15 +1699,13 @@ export function createRestRouter(
     if (url.startsWith('/api/files/cached') && req.method === 'GET') {
       void (async () => {
         try {
-          await ensureCacheDir();
-          const cacheFiles = await readdir(gcodeCacheDir());
-          const cacheHashes = new Set(cacheFiles.map((f) => f.replace(/\.gcode$/, '')));
           const params = new URL(req.url || '', 'http://localhost').searchParams;
           const checkFiles = params.getAll('file');
           const cached: string[] = [];
+          // Through the shared helper, so the key and the freshness rule are never
+          // re-derived here (ELEG-220; the bare-name hash had not matched since ELEG-105).
           for (const f of checkFiles) {
-            const hash = createHash('sha256').update(f).digest('hex').slice(0, 16);
-            if (cacheHashes.has(hash)) cached.push(f);
+            if (await isGcodeCached(f, config)) cached.push(f);
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ cached }));
