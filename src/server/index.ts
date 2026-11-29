@@ -129,6 +129,8 @@ if (config.serviceApiKey) {
 
 // --- State Store (shared state for all consumers) ---
 const store = new StateStore(bridge, config.progressInterval);
+// The active print's 1046 asks the storage the file is on (ELEG-224).
+store.resolveActiveLocation = (name) => resolveGcodeLocation(name, config);
 
 // --- Print guard backstop (ELEG-176) — every surface checks first; this catches any that forget ---
 bridge.setCommandGuard((method, params) => printBusyRefusal(method, params, store.status));
