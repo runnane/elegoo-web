@@ -1712,9 +1712,13 @@ export function createRestRouter(
           res.writeHead(result.success ? 200 : 502, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         })
-        .catch((err) => {
+        .catch((err: unknown) => {
+          // Log the detail; the client gets a fixed message (ELEG-238).
+          log.error(
+            `SDCP video stream enable failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
           res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: false, error: err.message }));
+          res.end(JSON.stringify({ success: false, error: 'Internal error' }));
         });
       return;
     }
