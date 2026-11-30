@@ -11,6 +11,10 @@ import { type MqttPhase, mqttPhase } from '../types.js';
 
 const log = getLogger('MQTT');
 
+/** Client-facing SDCP video-stream errors: fixed text, never an exception's (ELEG-238). */
+export const SDCP_ERROR_CREATE = 'Could not open the SDCP WebSocket (see the service log)';
+export const SDCP_ERROR_CONNECT = 'SDCP connection failed (see the service log)';
+
 export interface MqttBridgeEvents {
   connected: [sn: string];
   disconnected: [];
@@ -517,6 +521,10 @@ export class MqttBridge extends EventEmitter {
    * Option 1a: Send CmdVideoStreamControl via SDCP WebSocket (port 3030).
    * This is what the official Elegoo app does on every connect.
    * Returns a promise that resolves with the result.
+   *
+   * `error` goes to an HTTP client verbatim, so it is always one of the fixed strings
+   * below. The underlying exception text (which can name the printer's address and
+   * port, or carry a stack) goes to the log only (ELEG-238, CodeQL stack-trace-exposure).
    */
   enableVideoStreamSDCP(): Promise<{ success: boolean; videoUrl?: string; error?: string }> {
     const url = `ws://${this.printerIp}:3030/websocket`;
@@ -529,7 +537,7 @@ export class MqttBridge extends EventEmitter {
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         log.warn(`[VideoStream] SDCP: failed to create WebSocket: ${msg}`);
-        resolve({ success: false, error: msg });
+        resolve({ success: false, error: SDCP_ERROR_CREATE });
         return;
       }
 
@@ -579,7 +587,7 @@ export class MqttBridge extends EventEmitter {
       ws.on('error', (err: Error) => {
         log.warn(`[VideoStream] SDCP: error: ${err.message}`);
         clearTimeout(timeout);
-        resolve({ success: false, error: err.message });
+        resolve({ success: false, error: SDCP_ERROR_CONNECT });
       });
 
       ws.on('close', () => {

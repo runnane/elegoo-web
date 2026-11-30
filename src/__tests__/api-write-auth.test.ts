@@ -479,3 +479,16 @@ describe('connection presets', () => {
     expect(r.status).toBe(201);
   });
 });
+
+// ELEG-238 (CodeQL js/stack-trace-exposure): a thrown error's text never reaches the body.
+describe('POST /api/debug/videostream/sdcp error body', () => {
+  it('returns a fixed message, not the exception, when the bridge rejects', async () => {
+    const err = new Error('boom from /srv/internal/mqtt-bridge.ts:999');
+    bridge.enableVideoStreamSDCP.mockRejectedValueOnce(err);
+    const r = await send('POST', '/api/debug/videostream/sdcp', { Authorization: `Bearer ${KEY}` });
+    expect(r.status).toBe(500);
+    expect(JSON.parse(r.body)).toEqual({ success: false, error: 'Internal error' });
+    expect(r.body).not.toContain('/srv/internal');
+    expect(r.body).not.toMatch(/\bat \S+ \(/);
+  });
+});
