@@ -53,6 +53,7 @@ import { getLogger } from './logger.js';
 import { cacheGcodeBuffer } from './rest-api.js';
 import { printerDownloadGate } from './printer-download-gate.js';
 import { authorize, checkKey, extractKey } from './write-auth.js';
+import { multipartBoundary } from './http-text.js';
 import { printBusyRefusalAll } from './print-guard.js';
 import { translateGcode } from './printer-commands.js';
 import {
@@ -2289,12 +2290,11 @@ export class MoonrakerServer {
   // POST /server/files/upload  (multipart/form-data: file, path, root, print)
   private handleFileUpload(req: IncomingMessage, res: ServerResponse): void {
     const contentType = req.headers['content-type'] || '';
-    const boundaryMatch = contentType.match(/boundary=(.+?)(?:;|$)/);
-    if (!boundaryMatch) {
+    const boundary = multipartBoundary(contentType);
+    if (boundary === null) {
       jsonError(res, 'Missing multipart boundary');
       return;
     }
-    const boundary = boundaryMatch[1];
     const MAX_UPLOAD = 500 * 1024 * 1024; // 500 MB
 
     readBodyRaw(req, MAX_UPLOAD)
