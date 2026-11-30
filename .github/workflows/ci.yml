@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# Least privilege for GITHUB_TOKEN (ELEG-239, CodeQL actions/missing-workflow-permissions).
+# The job only checks out and runs `pnpm gates`; it writes nothing back to the repo.
+permissions:
+  contents: read
+
 jobs:
   ci:
     runs-on: ubuntu-latest
