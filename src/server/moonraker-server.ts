@@ -124,7 +124,7 @@ const _fanPct = (f?: FanInfo) => (f ? f.speed / 255 : 0);
 
 // ── Simple file-backed key/value database ────────────────────────
 
-class MoonrakerDatabase {
+export class MoonrakerDatabase {
   private namespaces = new Map<string, Record<string, unknown>>();
   private filePath: string;
   private dirty = false;
@@ -198,6 +198,11 @@ class MoonrakerDatabase {
     const ns = this.namespaces.get(namespace)!;
     // Support dotted key paths for nested writes
     const parts = key.split('.');
+    // The key comes straight from a JSON-RPC / HTTP client: refuse path segments that
+    // would walk onto Object.prototype (prototype pollution, CodeQL js/prototype-pollution-utility).
+    if (parts.some((p) => p === '__proto__' || p === 'constructor' || p === 'prototype')) {
+      return { namespace, key, value };
+    }
     if (parts.length === 1) {
       ns[key] = value;
     } else {
