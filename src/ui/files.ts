@@ -685,7 +685,7 @@ export function renderFiles(state: PrinterState, client: CommandSender): void {
           <div class="file-actions">
             ${isFolder ? '' : `<button class="btn btn-sm btn-ghost file-info-btn" title="Details &amp; actions" aria-label="Details and actions">⋯</button>`}
             ${isFolder ? '' : `<button class="btn btn-sm btn-ghost file-queue-btn" title="Add to print queue" aria-label="Add to print queue">＋</button>`}
-            ${isFolder ? '' : `<button class="btn btn-sm btn-primary file-print-btn" title="Print">▶</button>`}
+            ${isFolder ? '' : `<button class="btn btn-sm btn-primary file-print-btn" title="Print" aria-label="Print ${escapeAttr(file.filename)}">🖨️</button>`}
           </div>
         </div>
       </div>`;

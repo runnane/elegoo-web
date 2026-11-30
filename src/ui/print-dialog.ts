@@ -232,7 +232,7 @@ function showDialog(
       </div>`;
   }
 
-  // Queue mode: the reminder, and a checkbox that must be ticked before ▶ Print (ELEG-35).
+  // Queue mode: the reminder, and a checkbox that must be ticked before 🖨️ Print (ELEG-35).
   const queueHtml = queue
     ? `
       <div class="print-dialog-section print-dialog-queue">
@@ -284,7 +284,7 @@ function showDialog(
       </div>
       <div class="print-dialog-footer">
         <button class="btn btn-ghost" id="print-dialog-cancel">Cancel</button>
-        <button class="btn btn-primary" id="print-dialog-confirm">▶ Print</button>
+        <button class="btn btn-primary" id="print-dialog-confirm">🖨️ Print</button>
       </div>
     </div>
   `;

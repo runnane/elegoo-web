@@ -33,7 +33,7 @@ export function getAvailableTrays(canvas: CanvasInfo | null): FlatTray[] {
  * Only when there is a tray to map to. A printer can report a `canvas_list` whose
  * unit is disconnected, or connected with every tray empty, while printing from
  * filament loaded straight into the toolhead — keying this on `canvas_list.length`
- * left every colour unmappable and refused ▶ Print outright (ELEG-113).
+ * left every colour unmappable and refused 🖨️ Print outright (ELEG-113).
  */
 export function needsTrayMapping(canvas: CanvasInfo | null, colorMapLength: number): boolean {
   return colorMapLength > 0 && getAvailableTrays(canvas).length > 0;
