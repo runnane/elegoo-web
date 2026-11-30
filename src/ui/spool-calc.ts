@@ -2,6 +2,7 @@
 
 import type { PrinterState } from '../printer-state';
 import { DEFAULT_FILAMENT_DENSITY, FILAMENT_DENSITY } from '../filament-density';
+import { escapeAttr, escapeHtml } from './helpers';
 import {
   type ApplyResult,
   type SpoolEstimate,
@@ -41,6 +42,8 @@ function loadParams(): SpoolParams {
     if (raw) {
       const loaded = { ...DEFAULTS, ...JSON.parse(raw) } as SpoolParams;
       // A value saved by an older build may be impossible; start over rather than render it.
+      // The material is the one unvalidated string; only a known key may survive.
+      if (!(loaded.material in FILAMENT_DENSITY)) loaded.material = DEFAULTS.material;
       if (Object.keys(validateSpool(loaded)).length === 0) return loaded;
     }
   } catch {
@@ -238,19 +241,19 @@ function renderSVG(p: SpoolParams, calc: ReturnType<typeof calculate>): string {
   // Flange diameter
   svg += `<line x1="${dimX - 6}" y1="${cy - flangeR}" x2="${dimX - 6}" y2="${cy + flangeR}" 
     stroke="var(--text-muted)" stroke-width="0.8" marker-start="url(#arr)" marker-end="url(#arr)"/>`;
-  svg += `<text x="${dimX}" y="${cy + 4}" fill="var(--text-muted)" font-size="10" font-family="monospace">${p.flangeDiameter}mm</text>`;
+  svg += `<text x="${dimX}" y="${cy + 4}" fill="var(--text-muted)" font-size="10" font-family="monospace">${Number(p.flangeDiameter)}mm</text>`;
 
   // Hub diameter
   const hubDimX = left - flangeThick - 14;
   svg += `<line x1="${hubDimX + 6}" y1="${cy - hubR}" x2="${hubDimX + 6}" y2="${cy + hubR}" 
     stroke="var(--text-muted)" stroke-width="0.8"/>`;
-  svg += `<text x="${hubDimX - 2}" y="${cy + 4}" fill="var(--text-muted)" font-size="10" font-family="monospace" text-anchor="end">${p.hubDiameter}mm</text>`;
+  svg += `<text x="${hubDimX - 2}" y="${cy + 4}" fill="var(--text-muted)" font-size="10" font-family="monospace" text-anchor="end">${Number(p.hubDiameter)}mm</text>`;
 
   // Spool width (bottom)
   const widthY = cy + flangeR + 16;
   svg += `<line x1="${left}" y1="${widthY}" x2="${right}" y2="${widthY}" 
     stroke="var(--text-muted)" stroke-width="0.8"/>`;
-  svg += `<text x="${cx}" y="${widthY + 14}" fill="var(--text-muted)" font-size="10" font-family="monospace" text-anchor="middle">${p.spoolWidth}mm</text>`;
+  svg += `<text x="${cx}" y="${widthY + 14}" fill="var(--text-muted)" font-size="10" font-family="monospace" text-anchor="middle">${Number(p.spoolWidth)}mm</text>`;
 
   // Filament outer radius indicator
   if (filamentR > hubR + 2) {
@@ -300,21 +303,21 @@ export function renderSpoolCalc(): void {
           <div class="form-group">
             <label for="sc-hub-dia">Hub Diameter (inner)</label>
             <div class="input-with-unit">
-              <input type="number" id="sc-hub-dia" value="${p.hubDiameter}" min="10" max="120" step="1">
+              <input type="number" id="sc-hub-dia" value="${Number(p.hubDiameter)}" min="10" max="120" step="1">
               <span class="input-unit">mm</span>
             </div>
           </div>
           <div class="form-group">
             <label for="sc-flange-dia">Flange Diameter (outer)</label>
             <div class="input-with-unit">
-              <input type="number" id="sc-flange-dia" value="${p.flangeDiameter}" min="50" max="400" step="1">
+              <input type="number" id="sc-flange-dia" value="${Number(p.flangeDiameter)}" min="50" max="400" step="1">
               <span class="input-unit">mm</span>
             </div>
           </div>
           <div class="form-group">
             <label for="sc-width">Spool Width</label>
             <div class="input-with-unit">
-              <input type="number" id="sc-width" value="${p.spoolWidth}" min="10" max="150" step="1">
+              <input type="number" id="sc-width" value="${Number(p.spoolWidth)}" min="10" max="150" step="1">
               <span class="input-unit">mm</span>
             </div>
           </div>
@@ -323,21 +326,21 @@ export function renderSpoolCalc(): void {
           <div class="form-group">
             <label for="sc-empty-weight">Empty Spool Weight</label>
             <div class="input-with-unit">
-              <input type="number" id="sc-empty-weight" value="${p.emptyWeight}" min="0" max="2000" step="1">
+              <input type="number" id="sc-empty-weight" value="${Number(p.emptyWeight)}" min="0" max="2000" step="1">
               <span class="input-unit">g</span>
             </div>
           </div>
           <div class="form-group">
             <label for="sc-full-weight">Full Spool Weight (spool + filament)</label>
             <div class="input-with-unit">
-              <input type="number" id="sc-full-weight" value="${p.fullWeight}" min="0" max="10000" step="1">
+              <input type="number" id="sc-full-weight" value="${Number(p.fullWeight)}" min="0" max="10000" step="1">
               <span class="input-unit">g</span>
             </div>
           </div>
           <div class="form-group">
             <label for="sc-current-weight">Current Weight</label>
             <div class="input-with-unit">
-              <input type="number" id="sc-current-weight" value="${p.currentWeight}" min="0" max="10000" step="1">
+              <input type="number" id="sc-current-weight" value="${Number(p.currentWeight)}" min="0" max="10000" step="1">
               <span class="input-unit">g</span>
             </div>
           </div>
@@ -346,7 +349,7 @@ export function renderSpoolCalc(): void {
           <div class="form-group">
             <label for="sc-outer-dia">Current Outer Diameter</label>
             <div class="input-with-unit">
-              <input type="number" id="sc-outer-dia" value="${p.currentOuterDiameter || ''}" min="0" max="400" step="1" placeholder="e.g. 180">
+              <input type="number" id="sc-outer-dia" value="${Number(p.currentOuterDiameter) || ''}" min="0" max="400" step="1" placeholder="e.g. 180">
               <span class="input-unit">mm</span>
             </div>
             <span class="settings-hint">Measure the filament wound on the spool with a ruler — updates weight automatically</span>
@@ -359,7 +362,7 @@ export function renderSpoolCalc(): void {
               ${Object.keys(FILAMENT_DENSITY)
                 .map(
                   (m) =>
-                    `<option value="${m}"${m === p.material ? ' selected' : ''}>${m} (${FILAMENT_DENSITY[m]} g/cm³)</option>`,
+                    `<option value="${escapeAttr(m)}"${m === p.material ? ' selected' : ''}>${escapeHtml(m)} (${Number(FILAMENT_DENSITY[m])} g/cm³)</option>`,
                 )
                 .join('')}
             </select>
