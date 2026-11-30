@@ -15,6 +15,8 @@
  * The SPA is served by the origin it calls, so it needs none of this.
  */
 
+import { trimTrailingSlashes } from './http-text.js';
+
 /** Parsed `CORS_ALLOWED_ORIGINS`. `'*'` is the explicit, opt-in escape hatch. */
 export type CorsPolicy = { kind: 'none' } | { kind: 'any' } | { kind: 'list'; origins: string[] };
 
@@ -38,7 +40,7 @@ export function parseCorsPolicy(raw: string | undefined): CorsPolicy {
     ...new Set(
       value
         .split(',')
-        .map((s) => s.trim().replace(/\/+$/, ''))
+        .map((s) => trimTrailingSlashes(s.trim()))
         .filter(Boolean),
     ),
   ];
@@ -59,7 +61,7 @@ export function allowOriginFor(
   if (policy.kind === 'none') return null;
   if (policy.kind === 'any') return '*';
   if (!requestOrigin) return null;
-  return policy.origins.includes(requestOrigin.replace(/\/+$/, '')) ? requestOrigin : null;
+  return policy.origins.includes(trimTrailingSlashes(requestOrigin)) ? requestOrigin : null;
 }
 
 /** Minimal shape of what `applyCors` writes to — keeps this module free of node:http. */
