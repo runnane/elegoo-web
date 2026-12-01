@@ -17,10 +17,10 @@ Each session gets its own MCP server instance with access to the shared printer 
 
 ## Authentication
 
-When the service runs with `SERVICE_API_KEY` set, **every tool that changes the machine
-needs the key**: all 21 tools under Control, Print Management, Maintenance, File & Filament
-and Camera & Advanced below, `send_command` included. The 10 Read-Only tools, all
-`printer://*` resources, `initialize` and `tools/list` stay open.
+When the service runs with `SERVICE_API_KEY` set, **every tool that changes the machine or
+the print queue needs the key**: all 30 tools under Control, Print Management, Maintenance,
+File & Filament, Print Queue and Camera & Advanced below, `send_command` included. The 18
+Read-Only tools, all `printer://*` resources, `initialize` and `tools/list` stay open.
 
 Send the key as a Bearer token on **every** request (`X-Api-Key: <key>` is accepted too):
 
@@ -85,15 +85,23 @@ Open — no key needed.
 | Tool | Parameters | Description |
 |------|-----------|-------------|
 | `status` | — | Printer status summary (text) |
+| `printer_overview` | — | Single comprehensive snapshot (state, pause/job flags, temps, toolhead, print, CANVAS, exceptions, camera/AI health, queue, recent events) |
 | `temperatures` | — | Nozzle, bed, and chamber temperatures |
-| `print_progress` | — | Active print details (filename, progress, layer, elapsed, remaining, speed) |
+| `print_progress` | — | Active print details (status, sub-status, `is_paused`, `is_job_active`, filename, progress, layer, elapsed, remaining, speed) |
 | `files` | — | List gcode files with sizes |
-| `events` | `count?` (number, default 20) | Recent event log entries |
+| `get_file_detail` | `filename`, `source?` (local\|u-disk, default local) | Query gcode file metadata (`1046`: layers, estimated time, filament usage, `color_map`) |
+| `storage_info` | — | Query printer storage capacity (`1048`: total/used/free bytes) |
+| `print_history` | `offset?` (int >= 0, default 0), `limit?` (1-100, default 20) | Query historical print records stored on the printer (`1036`) |
+| `events` | `count?` (int 1-1000, default 20) | Recent event log entries |
 | `system_info` | — | Firmware, hardware, and network info, from method 1001 (`GET_ATTRIBUTES`) |
 | `zones` | — | Toolhead zone state (current zone, history) |
-| `layers` | `last?` (number, default all) | Layer time history |
+| `layers` | `last?` (int 1-10000, default all) | Layer time history |
 | `filament_usage` | — | Per-spool filament usage tracking |
 | `canvas_info` | — | Canvas/AMS spool status (colors, types, loaded state) |
+| `camera_snapshot` | — | Capture a live JPEG camera frame (native MCP image content) plus camera health |
+| `queue_status` | — | Current print queue items, active job, hold state, and last finished job |
+| `reports_list` | `limit?` (int 1-100, default 20) | List saved print reports (newest first) plus active print summary |
+| `report_get` | `id` | Get full JSON for one saved print report |
 
 ### Control
 
@@ -106,7 +114,7 @@ Open — no key needed.
 | `speed_mode` | `mode` (silent\|balanced\|sport\|ludicrous) | Set print speed mode |
 | `led` | `on` (boolean) | Toggle LED light on/off |
 | `home` | `axes?` (xy\|z\|xyz, default xyz) | Home printer axes |
-| `move` | `axis` (x\|y\|z), `distance` (mm) | Jog a single axis (negative = reverse) |
+| `move` | `axis` (x\|y\|z), `distance` (-300 to 300 mm) | Jog a single axis (negative = reverse) |
 
 **Refused while a job is active** (status Printing or Power Loss Recovery; see the print guard under [Error Handling](#error-handling)): `home` and `move` always. `set_temperature` is refused when it would turn a heater off (`bed: 0`, `nozzle: 0`) or set the nozzle below 170 °C. Any other target change still goes through mid-print. A call with both targets is all or nothing: if either target is refused, nothing is sent. `fan`, `speed_mode` and `led` stay available.
 
@@ -116,7 +124,7 @@ Open — no key needed.
 
 | Tool | Parameters | Description |
 |------|-----------|-------------|
-| `start_print` | `filename`, `source?` (local\|u-disk, default local) | Start printing a file |
+| `start_print` | `filename`, `source?` (local\|u-disk, default local), `config?` (`slot_map`, `print_layout`, `delay_video`, `printer_check`, `bedlevel_force`) | Start printing a file (refused if a job is already active) |
 | `pause_print` | — | Pause current print |
 | `resume_print` | — | Resume paused print |
 | `stop_print` | — | Stop/cancel current print |
@@ -144,9 +152,25 @@ Open — no key needed.
 | `delete_file` | `path`, `source?` (local\|u-disk, default local) | Delete a file from printer storage |
 | `load_filament` | — | Feed/load filament into extruder |
 | `unload_filament` | — | Retract/unload filament from extruder |
+| `load_tray` | `canvas_id` (0-3), `tray_id` (0-3) | Load filament from a specific Canvas tray (`2001`) |
+| `unload_tray` | `canvas_id` (0-3), `tray_id` (0-3) | Unload filament from a specific Canvas tray (`2002`) |
+| `set_tray_filament` | `canvas_id`, `tray_id`, `brand`, `filament_type`, `filament_name`, `filament_code?`, `filament_color` (`#RRGGBB`), `filament_min_temp`, `filament_max_temp` | Configure filament metadata on a Canvas tray (`2003`) |
 | `set_auto_refill` | `enabled` (boolean) | Enable/disable Canvas auto-refill |
 
-**`load_filament` and `unload_filament` are refused while a job is active**, because they would start a filament change under a print.
+**`load_filament`, `unload_filament`, `load_tray` and `unload_tray` are refused while a job is active**, because they would start a filament change under a print.
+
+### Print Queue
+
+**Needs the key.**
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| `queue_add` | `filename`, `source?` (local\|u-disk, default local) | Append a file to the print queue |
+| `queue_remove` | `id` | Remove one queued job by ID |
+| `queue_move` | `id`, `index` (int >= 0) | Reorder a queued job |
+| `queue_clear` | — | Empty the waiting list |
+| `queue_resume` | — | Release a queue hold (never starts a print on its own) |
+| `queue_start_next` | `bed_cleared` (literal `true`), `id?`, `config?` | Start the head queued job (requires explicit `bed_cleared: true`) |
 
 ### Camera & Advanced
 
@@ -155,7 +179,7 @@ Open — no key needed.
 | Tool | Parameters | Description |
 |------|-----------|-------------|
 | `enable_video_stream` | `method?` (sdcp\|mqtt, default sdcp) | Enable camera MJPEG stream |
-| `send_command` | `method` (number), `params?` (JSON string, default "{}") | Send raw MQTT command (advanced) |
+| `send_command` | `method` (int > 0), `params?` (JSON object string, default "{}"), `wait_ms?` (0-15000) | Send raw MQTT command (advanced; optionally awaits `api_response`) |
 
 **`send_command` follows the same print guard**, by method number, so it is no way around it.
 
@@ -166,20 +190,20 @@ Open — no key needed.
   - `home`, `move`;
   - heater-off and a nozzle below 170 °C via `set_temperature`;
   - the four calibrations;
-  - `load_filament`, `unload_filament`;
+  - `load_filament`, `unload_filament`, `load_tray`, `unload_tray`;
   - the matching raw methods through `send_command`: 1024–1028, 1032–1035, 2001 and 2002.
 
   The policy is `src/server/print-guard.ts` (ELEG-176). `/ws`, Moonraker and OctoPrint apply the same rule.
 
 - Tools that require a printer connection return `isError: true` with "Printer not connected" if the MQTT bridge is disconnected.
 - Parameter validation is enforced via Zod schemas — invalid values return descriptive errors.
-- `send_command` parses the `params` string as JSON and returns an error if invalid.
+- `send_command` parses the `params` string as a JSON object and returns an error if invalid.
 
 ## Examples
 
-### Get printer status
+### Get full printer overview
 ```json
-{ "method": "tools/call", "params": { "name": "status" } }
+{ "method": "tools/call", "params": { "name": "printer_overview" } }
 ```
 
 ### Set nozzle to 210°C
@@ -187,9 +211,9 @@ Open — no key needed.
 { "method": "tools/call", "params": { "name": "set_temperature", "arguments": { "nozzle": 210 } } }
 ```
 
-### Start a print
+### Start a print with Canvas slot mapping
 ```json
-{ "method": "tools/call", "params": { "name": "start_print", "arguments": { "filename": "model.gcode" } } }
+{ "method": "tools/call", "params": { "name": "start_print", "arguments": { "filename": "model.gcode", "config": { "slot_map": [{ "t": 0, "canvas_id": 0, "tray_id": 1 }] } } } }
 ```
 
 ### Get last 10 events
@@ -197,7 +221,7 @@ Open — no key needed.
 { "method": "tools/call", "params": { "name": "events", "arguments": { "count": 10 } } }
 ```
 
-### Send raw MQTT command
+### Send raw MQTT command and await reply
 ```json
-{ "method": "tools/call", "params": { "name": "send_command", "arguments": { "method": 1001 } } }
+{ "method": "tools/call", "params": { "name": "send_command", "arguments": { "method": 1048, "wait_ms": 3000 } } }
 ```

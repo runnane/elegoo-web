@@ -253,7 +253,7 @@ const httpServer = createServer((req, res) => {
         config.corsPolicy,
         req.headers.origin,
         'GET, POST, DELETE, OPTIONS',
-        'Content-Type, Authorization, mcp-session-id',
+        'Content-Type, Authorization, X-Api-Key, mcp-session-id',
         'mcp-session-id',
       ),
     );
@@ -262,7 +262,12 @@ const httpServer = createServer((req, res) => {
       res.end();
       return;
     }
-    handleMcpRequest(req, res, store, bridge, config.serviceApiKey).catch((err) => {
+    handleMcpRequest(req, res, store, bridge, config.serviceApiKey, {
+      config,
+      aiMonitor,
+      reportCollector,
+      printQueue,
+    }).catch((err) => {
       log.error('MCP request error:', err);
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
