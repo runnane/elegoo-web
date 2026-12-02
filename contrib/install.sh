@@ -135,6 +135,7 @@ fi
 # Single files: no delete semantics to get right.
 cp "$SCRIPT_DIR/package.json" "$INSTALL_DIR/"
 cp "$SCRIPT_DIR/pnpm-lock.yaml" "$INSTALL_DIR/"
+cp "$SCRIPT_DIR/pnpm-workspace.yaml" "$INSTALL_DIR/"
 cp "$SCRIPT_DIR/tsconfig.json" "$INSTALL_DIR/"
 cp "$SCRIPT_DIR/tsconfig.server.json" "$INSTALL_DIR/" 2>/dev/null || true
 
