@@ -40,8 +40,8 @@ importers:
         specifier: ^1.48.0
         version: 1.48.0(supports-color@10.2.2)
       mqtt:
-        specifier: ^5.16.1
-        version: 5.16.1(supports-color@10.2.2)
+        specifier: ^5.17.0
+        version: 5.17.0(supports-color@10.2.2)
       pdfkit:
         specifier: ^0.21.0
         version: 0.21.0
@@ -2265,8 +2265,8 @@ packages:
   mqtt-packet@9.0.2:
     resolution: {integrity: sha512-MvIY0B8/qjq7bKxdN1eD+nrljoeaai+qjLJgfRn3TiMuz0pamsIWY2bFODPZMSNmabsLANXsLl4EMoWvlaTZWA==}
 
-  mqtt@5.16.1:
-    resolution: {integrity: sha512-9aEaiR/mLblsMAiynD8quhcGTaINdta2bdyknAtfVzESfoe6Ncdh/uEs5p+3zqcTEtgYErwL4pNk0QkAynXxlg==}
+  mqtt@5.17.0:
+    resolution: {integrity: sha512-ZW1PXUkJ6EwnLHy68r6r9eHpmaSB1HEE1vA+w3PgKrto2xV/iB1eNAoaTxpgopovYlAnokkvO3b9S5NgCLGb+Q==}
     engines: {node: '>=16.0.0'}
     hasBin: true
 
@@ -4829,7 +4829,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  mqtt@5.16.1(supports-color@10.2.2):
+  mqtt@5.17.0(supports-color@10.2.2):
     dependencies:
       '@types/readable-stream': 4.0.25
       '@types/ws': 8.18.2
