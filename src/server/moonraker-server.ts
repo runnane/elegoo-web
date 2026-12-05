@@ -124,6 +124,11 @@ const _fanPct = (f?: FanInfo) => (f ? f.speed / 255 : 0);
 
 // ── Simple file-backed key/value database ────────────────────────
 
+/** Path segments that would walk onto Object.prototype. */
+function isUnsafeKey(k: string): boolean {
+  return k === '__proto__' || k === 'constructor' || k === 'prototype';
+}
+
 export class MoonrakerDatabase {
   private namespaces = new Map<string, Record<string, unknown>>();
   private filePath: string;
@@ -200,20 +205,33 @@ export class MoonrakerDatabase {
     const parts = key.split('.');
     // The key comes straight from a JSON-RPC / HTTP client: refuse path segments that
     // would walk onto Object.prototype (prototype pollution, CodeQL js/prototype-pollution-utility).
-    if (parts.some((p) => p === '__proto__' || p === 'constructor' || p === 'prototype')) {
+    // Checked up front so a rejected key leaves no half-built intermediate objects, and again
+    // at each write below (ELEG-246): CodeQL only credits a comparison that sits at the write.
+    if (parts.some(isUnsafeKey)) {
       return { namespace, key, value };
     }
     if (parts.length === 1) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        return { namespace, key, value };
+      }
       ns[key] = value;
     } else {
       let current: Record<string, unknown> = ns;
       for (let i = 0; i < parts.length - 1; i++) {
-        if (!(parts[i] in current) || typeof current[parts[i]] !== 'object') {
-          current[parts[i]] = {};
+        const segment = parts[i];
+        if (segment === '__proto__' || segment === 'constructor' || segment === 'prototype') {
+          return { namespace, key, value };
         }
-        current = current[parts[i]] as Record<string, unknown>;
+        if (!(segment in current) || typeof current[segment] !== 'object') {
+          current[segment] = {};
+        }
+        current = current[segment] as Record<string, unknown>;
       }
-      current[parts[parts.length - 1]] = value;
+      const last = parts[parts.length - 1];
+      if (last === '__proto__' || last === 'constructor' || last === 'prototype') {
+        return { namespace, key, value };
+      }
+      current[last] = value;
     }
     this.dirty = true;
     return { namespace, key, value };
