@@ -7,7 +7,7 @@ import mqtt from 'mqtt';
 import { EventEmitter } from 'events';
 import WebSocket from 'ws';
 import { getLogger } from './logger.js';
-import { type MqttPhase, mqttPhase } from '../types.js';
+import { classifyCommandOutcome, ERROR_CODE_NAMES, type MqttPhase, mqttPhase } from '../types.js';
 
 const log = getLogger('MQTT');
 
@@ -34,6 +34,18 @@ export type MqttConnectFn = (url: string, opts: mqtt.IClientOptions) => mqtt.Mqt
  * dropped. See `MqttBridge.setCommandGuard`.
  */
 export type CommandGuard = (method: number, params: Record<string, unknown>) => string | null;
+
+/** Outcome of a request-reply MQTT command (`MqttBridge.requestCommand`). */
+export type CommandReply =
+  | { ok: true; data: Record<string, unknown>; result: Record<string, unknown> }
+  | { ok: false; error: string; errorCode?: number; refused?: boolean; timedOut?: boolean };
+
+interface PendingRequest {
+  id: number;
+  method: number;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (reply: CommandReply) => void;
+}
 
 /** A printer to (re)connect to — see `MqttBridge.retarget`. */
 export interface BridgeTarget {
@@ -64,6 +76,7 @@ export class MqttBridge extends EventEmitter {
   /** Foreign register_response topics on our SN already logged (ELEG-247); never reset. */
   private readonly ignoredRegisterTopics = new Set<string>();
   private commandGuard: CommandGuard | null = null;
+  private pendingRequests = new Map<number, PendingRequest>();
 
   /**
    * How long to wait after the broker connects before saying out loud that the printer
@@ -291,6 +304,7 @@ export class MqttBridge extends EventEmitter {
       }
     } else if (topic.includes('/api_response')) {
       const method = data.method as number;
+      this.resolvePendingRequest(method, data);
       this.emit('response', method, data);
     } else if (topic.includes('/api_status')) {
       this.emit('status', data);
@@ -449,11 +463,93 @@ export class MqttBridge extends EventEmitter {
     }
     if (!this.client || !this.sn) return null;
     this.commandId++;
+    const id = this.commandId;
     const topic = `elegoo/${this.sn}/${this.clientId}/api_request`;
-    const msg = { id: this.commandId, method, params };
+    const msg = { id, method, params };
     this.client.publish(topic, JSON.stringify(msg));
     this.emit('raw', 'sent', topic, msg);
-    return msg.id;
+    return id;
+  }
+
+  /**
+   * Publish an MQTT command and wait for its matching `api_response` (by `id`, or by
+   * `method` when firmware omits `id`). Surfaces non-zero `result.error_code` via
+   * `ERROR_CODE_NAMES` instead of pretending a rejected command succeeded.
+   */
+  requestCommand(
+    method: number,
+    params: Record<string, unknown>,
+    timeoutMs = 5000,
+  ): Promise<CommandReply> {
+    const refusal = this.commandGuard?.(method, params) ?? null;
+    if (refusal !== null) {
+      log.warn(`Dropped method ${method} at the bridge: ${refusal}`);
+      return Promise.resolve({ ok: false, error: refusal, refused: true });
+    }
+    if (!this.client || !this.sn) {
+      return Promise.resolve({ ok: false, error: 'Printer not connected' });
+    }
+    const id = this.sendCommand(method, params);
+    if (id === null) {
+      return Promise.resolve({ ok: false, error: 'Printer not connected' });
+    }
+    const clampedMs = Math.max(250, Math.min(30_000, Math.round(timeoutMs)));
+    return new Promise<CommandReply>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingRequests.delete(id);
+        resolve({
+          ok: false,
+          error: `Timed out after ${clampedMs}ms waiting for method ${method} response`,
+          timedOut: true,
+        });
+      }, clampedMs);
+      this.pendingRequests.set(id, { id, method, timer, resolve });
+    });
+  }
+
+  private resolvePendingRequest(method: number, data: Record<string, unknown>): void {
+    if (this.pendingRequests.size === 0) return;
+    const rawId = typeof data.id === 'number' ? data.id : null;
+    let entry: PendingRequest | undefined;
+    if (rawId !== null && this.pendingRequests.has(rawId)) {
+      entry = this.pendingRequests.get(rawId);
+    } else if (rawId === null) {
+      for (const candidate of this.pendingRequests.values()) {
+        if (candidate.method === method) {
+          entry = candidate;
+          break;
+        }
+      }
+    }
+    if (!entry) return;
+    this.pendingRequests.delete(entry.id);
+    clearTimeout(entry.timer);
+
+    const rawResult =
+      data.result && typeof data.result === 'object' && !Array.isArray(data.result)
+        ? (data.result as Record<string, unknown>)
+        : {};
+    const code =
+      typeof rawResult.error_code === 'number'
+        ? rawResult.error_code
+        : typeof data.error_code === 'number'
+          ? data.error_code
+          : 0;
+    const outcome = classifyCommandOutcome(code);
+    if (outcome !== 'ok') {
+      const label = ERROR_CODE_NAMES[code] ?? `Error ${code}`;
+      entry.resolve({ ok: false, errorCode: code, error: `${label} (code ${code})` });
+      return;
+    }
+    entry.resolve({ ok: true, data, result: rawResult });
+  }
+
+  private failPendingRequests(reason: string): void {
+    for (const entry of this.pendingRequests.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error: reason });
+    }
+    this.pendingRequests.clear();
   }
 
   /** Force a reconnect by tearing down the old client and calling connect() again */
@@ -480,6 +576,7 @@ export class MqttBridge extends EventEmitter {
    * inside 30s). So a no-op `error` listener stays on the discarded client.
    */
   private discardClient(): void {
+    this.failPendingRequests('Printer connection closed');
     const client = this.client;
     if (!client) return;
     this.client = null;
