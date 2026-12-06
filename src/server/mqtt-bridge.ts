@@ -61,6 +61,8 @@ export class MqttBridge extends EventEmitter {
   /** The delayed connect() scheduled by a heartbeat-forced reconnect. */
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private sawPrinterMessage = false;
+  /** Foreign register_response topics on our SN already logged (ELEG-247); never reset. */
+  private readonly ignoredRegisterTopics = new Set<string>();
   private commandGuard: CommandGuard | null = null;
 
   /**
@@ -236,7 +238,23 @@ export class MqttBridge extends EventEmitter {
       // vendor app, Home Assistant, a second instance). Taken as ours, a foreign success
       // re-ran init and emitted `connected` again (another Telegram "Printer connected"),
       // and a foreign `code: 3` marked us rejected (ELEG-189, from PR #158).
-      if (topic !== `elegoo/${this.sn}/${this.requestId}/register_response`) return;
+      if (topic !== `elegoo/${this.sn}/${this.requestId}/register_response`) {
+        // Ignored, but not silently when it is on our own SN: a firmware that answers on
+        // another topic would otherwise leave only "Retrying registration..." in the
+        // journal (ELEG-247). Once per distinct topic, so a foreign client re-registering
+        // every few seconds does not flood the log. Topic, error and code only.
+        if (
+          this.sn &&
+          topic.startsWith(`elegoo/${this.sn}/`) &&
+          !this.ignoredRegisterTopics.has(topic)
+        ) {
+          this.ignoredRegisterTopics.add(topic);
+          log.info(
+            `Ignoring register_response on another client's topic ${topic} (error=${String(data.error)}, code=${String(data.code)})`,
+          );
+        }
+        return;
+      }
       if (data.error === 'ok') {
         // A repeated success for a session already up is not a new connection.
         if (this._connected) return;
