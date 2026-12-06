@@ -15,11 +15,17 @@ import type mqtt from 'mqtt';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MqttBridge, type MqttConnectFn } from '../mqtt-bridge.js';
 
+const logged = vi.hoisted(() => ({ info: vi.fn() }));
+vi.mock('../logger.js', () => ({
+  getLogger: () => ({ info: logged.info, warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
+}));
+
 const SN = 'TESTSN';
 const FOREIGN = 'ffffffffffffffffffffffffff';
 const bridges: MqttBridge[] = [];
 afterEach(() => {
   for (const b of bridges.splice(0)) b.disconnect();
+  logged.info.mockClear();
 });
 
 function registeredBridge() {
@@ -97,6 +103,58 @@ describe('MqttBridge registration replies (ELEG-189)', () => {
     const { bridge, requestId, reply } = registeredBridge();
     reply(requestId, { code: 3 });
     expect(bridge.registrationRejected).toBe(true);
+  });
+
+  const ignoreLines = () =>
+    logged.info.mock.calls
+      .map(([m]) => String(m))
+      .filter((m) => m.includes('Ignoring register_response'));
+
+  it('logs a foreign-topic reply on our SN once, and still ignores it (ELEG-247)', () => {
+    const { bridge, connected, reply } = registeredBridge();
+    reply(FOREIGN, { error: 'ok', code: 0, secret: 'do-not-log' });
+    expect(bridge.isConnected).toBe(false);
+    expect(bridge.registrationRejected).toBe(false);
+    expect(connected).not.toHaveBeenCalled();
+    const lines = ignoreLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(`elegoo/${SN}/${FOREIGN}/register_response`);
+    expect(lines[0]).toContain('error=ok');
+    expect(lines[0]).not.toContain('do-not-log');
+  });
+
+  it('logs the same foreign topic only once', () => {
+    const { reply } = registeredBridge();
+    reply(FOREIGN, { error: 'ok' });
+    reply(FOREIGN, { error: 'ok' });
+    expect(ignoreLines()).toHaveLength(1);
+  });
+
+  it('logs a second distinct foreign topic again', () => {
+    const { reply } = registeredBridge();
+    reply(FOREIGN, { error: 'ok' });
+    reply('eeeeeeeeeeeeeeeeeeeeeeeeee', { code: 3 });
+    const lines = ignoreLines();
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain('eeeeeeeeeeeeeeeeeeeeeeeeee');
+    expect(lines[1]).toContain('code=3');
+  });
+
+  it('does not log the ignore line for our own topic', () => {
+    const { bridge, requestId, reply } = registeredBridge();
+    reply(requestId, { error: 'ok' });
+    expect(bridge.isConnected).toBe(true);
+    expect(ignoreLines()).toHaveLength(0);
+  });
+
+  it('stays silent for a register_response on another SN', () => {
+    const { client } = registeredBridge();
+    client.emit(
+      'message',
+      `elegoo/OTHERSN/${FOREIGN}/register_response`,
+      Buffer.from(JSON.stringify({ error: 'ok' })),
+    );
+    expect(ignoreLines()).toHaveLength(0);
   });
 
   it('announces a genuine reconnection again after a drop', () => {
