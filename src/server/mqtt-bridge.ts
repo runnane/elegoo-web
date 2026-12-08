@@ -71,6 +71,12 @@ export class MqttBridge extends EventEmitter {
   private sawPrinterMessage = false;
   private commandGuard: CommandGuard | null = null;
   private pendingRequests = new Map<number, PendingRequest>();
+  /**
+   * Ids of commands sent for internal consumers (`requestCommand` and MCP tools), kept after
+   * the reply so `/ws` can keep those replies away from browsers via `isInternalRequest`.
+   */
+  private readonly internalRequestIds: number[] = [];
+  private static readonly MAX_INTERNAL_REQUEST_IDS = 256;
 
   /**
    * How long to wait after the broker connects before saying out loud that the printer
@@ -205,7 +211,10 @@ export class MqttBridge extends EventEmitter {
       this.stopSilenceWatch();
       // Never connected in the first place? Then there is no disconnection to report —
       // which is also the case when the printer is simply off when the service starts.
-      if (wasUp) this.emit('disconnected');
+      if (wasUp) {
+        this.failPendingRequests('Printer connection closed');
+        this.emit('disconnected');
+      }
     });
   }
 
@@ -282,7 +291,11 @@ export class MqttBridge extends EventEmitter {
       }
     } else if (topic.includes('/api_response')) {
       const method = data.method as number;
-      this.resolvePendingRequest(method, data);
+      // Only replies on OUR client topic can resolve our pending requests: `elegoo/#` stays
+      // subscribed when the SN is known, so other clients' api_response frames arrive here too.
+      if (this.sn && topic === `elegoo/${this.sn}/${this.clientId}/api_response`) {
+        this.resolvePendingRequest(data);
+      }
       this.emit('response', method, data);
     } else if (topic.includes('/api_status')) {
       this.emit('status', data);
@@ -450,9 +463,32 @@ export class MqttBridge extends EventEmitter {
   }
 
   /**
-   * Publish an MQTT command and wait for its matching `api_response` (by `id`, or by
-   * `method` when firmware omits `id`). Surfaces non-zero `result.error_code` via
-   * `ERROR_CODE_NAMES` instead of pretending a rejected command succeeded.
+   * Mark a command `id` returned by `sendCommand` as belonging to an internal caller (such as
+   * an MCP tool), so `WebSocketTransport`'s internal-response filter keeps its reply away from
+   * `/ws` browsers. `requestCommand` calls this automatically.
+   */
+  markInternalRequest(id: number | null): void {
+    if (typeof id !== 'number') return;
+    this.internalRequestIds.push(id);
+    if (this.internalRequestIds.length > MqttBridge.MAX_INTERNAL_REQUEST_IDS) {
+      this.internalRequestIds.shift();
+    }
+  }
+
+  /**
+   * True when `id` belongs to a request marked internal (either sent through `requestCommand`
+   * or recorded via `markInternalRequest`). Survives the reply so `/ws` listeners running after
+   * `resolvePendingRequest` still see it.
+   */
+  isInternalRequest(id: unknown): boolean {
+    return typeof id === 'number' && this.internalRequestIds.includes(id);
+  }
+
+  /**
+   * Publish an MQTT command and wait for its matching `api_response` on our own client topic
+   * (`elegoo/<sn>/<clientId>/api_response`), correlated strictly by `id`. Surfaces non-zero
+   * `result.error_code` via `ERROR_CODE_NAMES` instead of pretending a rejected command
+   * succeeded.
    */
   requestCommand(
     method: number,
@@ -471,6 +507,7 @@ export class MqttBridge extends EventEmitter {
     if (id === null) {
       return Promise.resolve({ ok: false, error: 'Printer not connected' });
     }
+    this.markInternalRequest(id);
     const clampedMs = Math.max(250, Math.min(30_000, Math.round(timeoutMs)));
     return new Promise<CommandReply>((resolve) => {
       const timer = setTimeout(() => {
@@ -481,24 +518,15 @@ export class MqttBridge extends EventEmitter {
           timedOut: true,
         });
       }, clampedMs);
+      timer.unref?.();
       this.pendingRequests.set(id, { id, method, timer, resolve });
     });
   }
 
-  private resolvePendingRequest(method: number, data: Record<string, unknown>): void {
+  private resolvePendingRequest(data: Record<string, unknown>): void {
     if (this.pendingRequests.size === 0) return;
-    const rawId = typeof data.id === 'number' ? data.id : null;
-    let entry: PendingRequest | undefined;
-    if (rawId !== null && this.pendingRequests.has(rawId)) {
-      entry = this.pendingRequests.get(rawId);
-    } else if (rawId === null) {
-      for (const candidate of this.pendingRequests.values()) {
-        if (candidate.method === method) {
-          entry = candidate;
-          break;
-        }
-      }
-    }
+    if (typeof data.id !== 'number') return;
+    const entry = this.pendingRequests.get(data.id);
     if (!entry) return;
     this.pendingRequests.delete(entry.id);
     clearTimeout(entry.timer);
@@ -591,6 +619,7 @@ export class MqttBridge extends EventEmitter {
     this.stopSlowRegisterRetry();
     this.stopSilenceWatch();
     this.discardClient();
+    this.internalRequestIds.length = 0;
     this._connected = false;
     this._brokerConnected = false;
     this._registerAttempts = 0;
@@ -690,9 +719,9 @@ export class MqttBridge extends EventEmitter {
    * Simpler since we already have the MQTT connection, but the handler
    * may not be implemented on all firmware versions.
    */
-  enableVideoStreamMQTT(): void {
+  enableVideoStreamMQTT(): number | null {
     log.info('[VideoStream] MQTT: sending method 1054 (CTRL_LIVE_STREAM) Enable=1');
-    this.sendCommand(1054, { Enable: 1 });
+    return this.sendCommand(1054, { Enable: 1 });
   }
 
   disconnect(): void {
@@ -700,6 +729,7 @@ export class MqttBridge extends EventEmitter {
     this.stopHeartbeat();
     this.stopRegisterRetry();
     this.stopSlowRegisterRetry();
+    this.failPendingRequests('Printer disconnected');
     this._connected = false;
     if (this.client) {
       this.client.end();

@@ -255,7 +255,8 @@ async function queryPrinter(
     const reply = await bridge.requestCommand(method, params, timeoutMs);
     return reply.ok ? json(reply.result) : err(`Method ${method} failed: ${reply.error}`);
   }
-  bridge.sendCommand(method, params);
+  const id = bridge.sendCommand(method, params);
+  if (typeof id === 'number') bridge.markInternalRequest?.(id);
   return txt(`Query method=${method} sent (bridge has no request-reply support)`);
 }
 
@@ -278,6 +279,16 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       return (cb as (...b: unknown[]) => unknown)(...a);
     }) as typeof cb;
     return mcp.registerTool(name, config, gated);
+  };
+
+  /**
+   * Send an MCP-originated command and mark its request id internal so `WebSocketTransport`
+   * keeps the printer's reply away from `/ws` browsers.
+   */
+  const sendCommand = (method: number, params: Record<string, unknown>): number | null => {
+    const id = bridge.sendCommand(method, params);
+    if (typeof id === 'number') bridge.markInternalRequest?.(id);
+    return id;
   };
 
   /**
@@ -531,17 +542,42 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
   mcp.registerTool(
     'print_history',
     {
-      description: 'Query historical print records stored on the printer',
+      description:
+        'Query historical print records stored on the printer (method 1036; offset/limit applied server-side)',
       inputSchema: {
         offset: z.number().int().min(0).optional().describe('Start offset (default 0)'),
         limit: z.number().int().min(1).max(100).optional().describe('Max records (default 20)'),
       },
     },
-    async (args) =>
-      queryPrinter(bridge, 1036, {
-        offset: args.offset ?? 0,
-        limit: args.limit ?? 20,
-      }),
+    async (args) => {
+      const c = needConn(bridge);
+      if (c) return c;
+      // Method 1036 takes no parameters on the wire; paginate history_task_list server-side.
+      if (typeof bridge.requestCommand === 'function') {
+        const reply = await bridge.requestCommand(1036, {}, 5000);
+        if (!reply.ok) return err(`Method 1036 failed: ${reply.error}`);
+        const offset = args.offset ?? 0;
+        const limit = args.limit ?? 20;
+        const listKey = Array.isArray(reply.result.history_task_list)
+          ? 'history_task_list'
+          : Array.isArray(reply.result.task_list)
+            ? 'task_list'
+            : null;
+        if (listKey) {
+          const full = reply.result[listKey] as unknown[];
+          return json({
+            ...reply.result,
+            total: typeof reply.result.total === 'number' ? reply.result.total : full.length,
+            offset,
+            limit,
+            [listKey]: full.slice(offset, offset + limit),
+          });
+        }
+        return json(reply.result);
+      }
+      sendCommand(1036, {});
+      return txt('Query method=1036 sent (bridge has no request-reply support)');
+    },
   );
 
   mcp.registerTool(
@@ -703,7 +739,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       // One frame carries both targets, so a mixed request is all or nothing.
       const busy = refuseWhilePrinting('set_temperature', 1028, p);
       if (busy) return busy;
-      bridge.sendCommand(1028, p);
+      sendCommand(1028, p);
       return txt(`Temperature set: ${JSON.stringify(p)}`);
     },
   );
@@ -721,7 +757,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       const c = needConn(bridge);
       if (c) return c;
       const key = { part: 'fan', aux: 'aux_fan', case: 'box_fan' }[args.name];
-      bridge.sendCommand(1030, {
+      sendCommand(1030, {
         [key]: Math.round((args.speed / 100) * 255),
       });
       return txt(`${args.name} fan → ${args.speed}%`);
@@ -740,7 +776,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       const c = needConn(bridge);
       if (c) return c;
       const v = { silent: 0, balanced: 1, sport: 2, ludicrous: 3 }[args.mode];
-      bridge.sendCommand(1031, { mode: v });
+      sendCommand(1031, { mode: v });
       return txt(`Speed → ${args.mode}`);
     },
   );
@@ -754,7 +790,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     async (args) => {
       const c = needConn(bridge);
       if (c) return c;
-      bridge.sendCommand(1029, { power: args.on ? 1 : 0 });
+      sendCommand(1029, { power: args.on ? 1 : 0 });
       return txt(`LED ${args.on ? 'on' : 'off'}`);
     },
   );
@@ -773,7 +809,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       const p = { homed_axes: args.axes ?? 'xyz' };
       const busy = refuseWhilePrinting('home', 1026, p);
       if (busy) return busy;
-      bridge.sendCommand(1026, p);
+      sendCommand(1026, p);
       return txt(`Homing ${args.axes ?? 'xyz'}`);
     },
   );
@@ -798,7 +834,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       const p = { axes: args.axis, distance: args.distance };
       const busy = refuseWhilePrinting('move', 1027, p);
       if (busy) return busy;
-      bridge.sendCommand(1027, p);
+      sendCommand(1027, p);
       return txt(`Moving ${args.axis} ${args.distance}mm`);
     },
   );
@@ -823,9 +859,9 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       const payload: Record<string, unknown> = {
         filename: args.filename,
         storage_media: args.source ?? 'local',
-        ...(cleanConfig ?? {}),
       };
-      bridge.sendCommand(1020, payload);
+      if (cleanConfig) payload.config = cleanConfig;
+      sendCommand(1020, payload);
       return txt(`Starting: ${args.filename}`);
     },
   );
@@ -833,21 +869,21 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
   writeTool('pause_print', { description: 'Pause current print' }, async () => {
     const c = needConn(bridge);
     if (c) return c;
-    bridge.sendCommand(1021, {});
+    sendCommand(1021, {});
     return txt('Paused');
   });
 
   writeTool('resume_print', { description: 'Resume paused print' }, async () => {
     const c = needConn(bridge);
     if (c) return c;
-    bridge.sendCommand(1023, {});
+    sendCommand(1023, {});
     return txt('Resumed');
   });
 
   writeTool('stop_print', { description: 'Stop/cancel current print' }, async () => {
     const c = needConn(bridge);
     if (c) return c;
-    bridge.sendCommand(1022, {});
+    sendCommand(1022, {});
     return txt('Stopped');
   });
 
@@ -857,7 +893,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     async () => {
       const c = needConn(bridge);
       if (c) return c;
-      bridge.sendCommand(1007, {});
+      sendCommand(1007, {});
       return txt('EMERGENCY STOP sent');
     },
   );
@@ -867,7 +903,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     if (c) return c;
     const busy = refuseWhilePrinting('auto_level', 1032, {});
     if (busy) return busy;
-    bridge.sendCommand(1032, {});
+    sendCommand(1032, {});
     return txt('Auto-leveling started');
   });
 
@@ -876,7 +912,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     if (c) return c;
     const busy = refuseWhilePrinting('pid_calibrate', 1034, {});
     if (busy) return busy;
-    bridge.sendCommand(1034, {});
+    sendCommand(1034, {});
     return txt('PID calibration started');
   });
 
@@ -885,7 +921,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     if (c) return c;
     const busy = refuseWhilePrinting('vibration_calibrate', 1033, {});
     if (busy) return busy;
-    bridge.sendCommand(1033, {});
+    sendCommand(1033, {});
     return txt('Vibration calibration started');
   });
 
@@ -909,7 +945,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       };
       const busy = refuseWhilePrinting('self_check', 1035, p);
       if (busy) return busy;
-      bridge.sendCommand(1035, p);
+      sendCommand(1035, p);
       return txt('Self-check started');
     },
   );
@@ -927,7 +963,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       const c = needConn(bridge);
       if (c) return c;
       // Method 1047 expects `file_path` as an array of paths (matching src/ui/files.ts).
-      bridge.sendCommand(1047, { storage_media: args.source ?? 'local', file_path: [args.path] });
+      sendCommand(1047, { storage_media: args.source ?? 'local', file_path: [args.path] });
       return txt(`Deleted: ${args.path}`);
     },
   );
@@ -937,7 +973,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     if (c) return c;
     const busy = refuseWhilePrinting('load_filament', 1024, {});
     if (busy) return busy;
-    bridge.sendCommand(1024, {});
+    sendCommand(1024, {});
     return txt('Loading filament');
   });
 
@@ -949,7 +985,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       if (c) return c;
       const busy = refuseWhilePrinting('unload_filament', 1025, {});
       if (busy) return busy;
-      bridge.sendCommand(1025, {});
+      sendCommand(1025, {});
       return txt('Unloading filament');
     },
   );
@@ -969,7 +1005,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       const p = { canvas_id: args.canvas_id, tray_id: args.tray_id };
       const busy = refuseWhilePrinting('load_tray', 2001, p);
       if (busy) return busy;
-      bridge.sendCommand(2001, p);
+      sendCommand(2001, p);
       return txt(`Loading Canvas ${args.canvas_id} tray ${args.tray_id}`);
     },
   );
@@ -989,7 +1025,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
       const p = { canvas_id: args.canvas_id, tray_id: args.tray_id };
       const busy = refuseWhilePrinting('unload_tray', 2002, p);
       if (busy) return busy;
-      bridge.sendCommand(2002, p);
+      sendCommand(2002, p);
       return txt(`Unloading Canvas ${args.canvas_id} tray ${args.tray_id}`);
     },
   );
@@ -1036,7 +1072,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
         filament_min_temp: args.filament_min_temp,
         filament_max_temp: args.filament_max_temp,
       };
-      bridge.sendCommand(2003, p);
+      sendCommand(2003, p);
       return txt(
         `Updated Canvas ${args.canvas_id} tray ${args.tray_id}: ${args.brand} ${args.filament_name} (${color})`,
       );
@@ -1052,7 +1088,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     async (args) => {
       const c = needConn(bridge);
       if (c) return c;
-      bridge.sendCommand(2004, { auto_refill: args.enabled });
+      sendCommand(2004, { auto_refill: args.enabled });
       return txt(`Auto-refill ${args.enabled ? 'enabled' : 'disabled'}`);
     },
   );
@@ -1164,7 +1200,8 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
           ? txt(`Stream enabled${result.videoUrl ? ` — URL: ${result.videoUrl}` : ''}`)
           : err(`SDCP failed: ${result.error}`);
       }
-      bridge.enableVideoStreamMQTT();
+      const id = bridge.enableVideoStreamMQTT();
+      if (typeof id === 'number') bridge.markInternalRequest?.(id);
       return txt('MQTT 1054 Enable=1 sent — check log for response');
     },
   );
@@ -1206,7 +1243,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
         const reply = await bridge.requestCommand(args.method, p, args.wait_ms);
         return reply.ok ? json(reply.result) : err(`Method ${args.method} failed: ${reply.error}`);
       }
-      bridge.sendCommand(args.method, p);
+      sendCommand(args.method, p);
       return txt(`Sent method=${args.method} params=${JSON.stringify(p)}`);
     },
   );

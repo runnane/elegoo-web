@@ -324,10 +324,12 @@ const wsTransport = new WebSocketTransport(httpServer, store, bridge, config);
 // Provide service references for status panel
 wsTransport.setServices({ telegram, aiMonitor });
 
-// The precacher's own local-root listing (ELEG-204) must not reach browsers: it would
-// replace a Files view that is showing a USB drive or a subfolder.
+// Replies to requests the service itself made must not reach browsers:
+// - the precacher's own 1044 listings (ELEG-204) would replace a Files view;
+// - MCP-originated requests (`bridge.isInternalRequest`) belong to the MCP caller, not `/ws`.
 wsTransport.setInternalResponseFilter(
-  (method, data) => Number(method) === 1044 && precacher.owns(data?.id),
+  (method, data) =>
+    (Number(method) === 1044 && precacher.owns(data?.id)) || bridge.isInternalRequest(data?.id),
 );
 
 // Push print queue changes to browsers rather than having the card poll.

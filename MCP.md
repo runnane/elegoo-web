@@ -91,7 +91,7 @@ Open — no key needed.
 | `files` | — | List gcode files with sizes |
 | `get_file_detail` | `filename`, `source?` (local\|u-disk, default local) | Query gcode file metadata (`1046`: layers, estimated time, filament usage, `color_map`) |
 | `storage_info` | — | Query printer storage capacity (`1048`: total/used/free bytes) |
-| `print_history` | `offset?` (int >= 0, default 0), `limit?` (1-100, default 20) | Query historical print records stored on the printer (`1036`) |
+| `print_history` | `offset?` (int >= 0, default 0), `limit?` (1-100, default 20) | Query historical print records stored on the printer (`1036` takes no parameters; `history_task_list` is sliced server-side) |
 | `events` | `count?` (int 1-1000, default 20) | Recent event log entries |
 | `system_info` | — | Firmware, hardware, and network info, from method 1001 (`GET_ATTRIBUTES`) |
 | `zones` | — | Toolhead zone state (current zone, history) |

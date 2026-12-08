@@ -11,6 +11,7 @@ function makeFakeMqtt() {
   const published: Array<{ topic: string; payload: Record<string, unknown> }> = [];
   const fakeClient = Object.assign(new EventEmitter(), {
     subscribe: vi.fn(),
+    unsubscribe: vi.fn(),
     publish: vi.fn((topic: string, msg: string) => {
       published.push({ topic, payload: JSON.parse(msg) as Record<string, unknown> });
     }),
@@ -20,12 +21,19 @@ function makeFakeMqtt() {
   const bridge = new MqttBridge('192.0.2.10', 'pass', 'SN123456', undefined, connectFn);
   bridge.connect();
   fakeClient.emit('connect');
-  // Simulate successful registration so bridge.isConnected becomes true.
-  const regTopic = (fakeClient.subscribe.mock.calls.find(
-    (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('register_response'),
-  )?.[0] ?? 'elegoo/SN123456/req/register_response') as string;
-  fakeClient.emit('message', regTopic, Buffer.from(JSON.stringify({ code: 0 })));
-  return { bridge, fakeClient, published };
+  // Read the bridge's real client_id and request_id from the registration it published.
+  const regMsg = published.find((p) => p.topic === 'elegoo/SN123456/api_register');
+  expect(regMsg, 'bridge published api_register').toBeDefined();
+  const clientId = regMsg!.payload.client_id as string;
+  const requestId = regMsg!.payload.request_id as string;
+  const responseTopic = `elegoo/SN123456/${clientId}/api_response`;
+  fakeClient.emit(
+    'message',
+    `elegoo/SN123456/${requestId}/register_response`,
+    Buffer.from(JSON.stringify({ error: 'ok' })),
+  );
+  expect(bridge.isConnected).toBe(true);
+  return { bridge, fakeClient, published, clientId, responseTopic };
 }
 
 async function connectInMemory(
@@ -51,15 +59,15 @@ describe('MqttBridge.requestCommand', () => {
     vi.useRealTimers();
   });
 
-  it('correlates api_response by id and returns result payload', async () => {
-    const { bridge, fakeClient, published } = makeFakeMqtt();
+  it('correlates api_response by id on our own client topic and returns result payload', async () => {
+    const { bridge, fakeClient, published, responseTopic } = makeFakeMqtt();
     const promise = bridge.requestCommand(1048, {}, 2000);
     const sent = published[published.length - 1];
     expect(sent.payload.method).toBe(1048);
 
     fakeClient.emit(
       'message',
-      'elegoo/SN123456/client/api_response',
+      responseTopic,
       Buffer.from(
         JSON.stringify({
           id: sent.payload.id,
@@ -75,13 +83,13 @@ describe('MqttBridge.requestCommand', () => {
   });
 
   it('surfaces non-zero error_code with human-readable ERROR_CODE_NAMES', async () => {
-    const { bridge, fakeClient, published } = makeFakeMqtt();
+    const { bridge, fakeClient, published, responseTopic } = makeFakeMqtt();
     const promise = bridge.requestCommand(2003, { canvas_id: 0, tray_id: 0 }, 2000);
     const sent = published[published.length - 1];
 
     fakeClient.emit(
       'message',
-      'elegoo/SN123456/client/api_response',
+      responseTopic,
       Buffer.from(
         JSON.stringify({
           id: sent.payload.id,
@@ -98,6 +106,96 @@ describe('MqttBridge.requestCommand', () => {
       expect(reply.error).toContain('Printer busy');
     }
     bridge.disconnect();
+  });
+
+  it("ignores a reply on another client's topic even with a colliding id", async () => {
+    vi.useFakeTimers();
+    const { bridge, fakeClient, published, clientId, responseTopic } = makeFakeMqtt();
+    const foreignClientId = clientId === 'ffffffffff' ? '0000000000' : 'ffffffffff';
+    const promise = bridge.requestCommand(1048, {}, 500);
+    const sent = published[published.length - 1];
+    let settled = false;
+    void promise.then(() => {
+      settled = true;
+    });
+
+    // Foreign client replies with the exact same numeric id.
+    fakeClient.emit(
+      'message',
+      `elegoo/SN123456/${foreignClientId}/api_response`,
+      Buffer.from(
+        JSON.stringify({
+          id: sent.payload.id,
+          method: 1048,
+          result: { error_code: 0, total: 1, free: 1 },
+        }),
+      ),
+    );
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    // Our own client topic later replies with the real payload.
+    fakeClient.emit(
+      'message',
+      responseTopic,
+      Buffer.from(
+        JSON.stringify({
+          id: sent.payload.id,
+          method: 1048,
+          result: { error_code: 0, total: 9_000, free: 3_000 },
+        }),
+      ),
+    );
+    const reply = await promise;
+    expect(reply).toMatchObject({ ok: true, result: { total: 9_000, free: 3_000 } });
+    bridge.disconnect();
+  });
+
+  it('does not resolve a reply that omits id (no method-only fallback)', async () => {
+    vi.useFakeTimers();
+    const { bridge, fakeClient, responseTopic } = makeFakeMqtt();
+    const promise = bridge.requestCommand(1048, {}, 500);
+
+    fakeClient.emit(
+      'message',
+      responseTopic,
+      Buffer.from(
+        JSON.stringify({
+          method: 1048,
+          result: { error_code: 0, total: 8_000, free: 4_000 },
+        }),
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(600);
+    const reply = await promise;
+    expect(reply.ok).toBe(false);
+    if (!reply.ok) expect(reply.timedOut).toBe(true);
+    bridge.disconnect();
+  });
+
+  it('unrefs the request timeout timer so pending requests cannot hold the process open', () => {
+    const { bridge } = makeFakeMqtt();
+    const unref = vi.fn();
+    const origSetTimeout = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+    ) => {
+      const handle = origSetTimeout(fn, ms);
+      handle.unref = () => {
+        unref();
+        return handle;
+      };
+      return handle;
+    }) as typeof setTimeout);
+    try {
+      void bridge.requestCommand(1048, {}, 2000);
+      expect(unref).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+      bridge.disconnect();
+    }
   });
 
   it('fails fast when refused by commandGuard without publishing', async () => {
@@ -297,6 +395,42 @@ describe('MCP read tools, validation fixes, overview, and camera_snapshot', () =
     expect(JSON.parse((storage.content as Array<{ text: string }>)[0].text)).toEqual({
       total: 1000,
       free: 400,
+    });
+    await close();
+  });
+
+  it('print_history sends empty params to 1036 and slices history_task_list server-side', async () => {
+    const tasks = [
+      { task_id: '1', task_name: 'a.gcode' },
+      { task_id: '2', task_name: 'b.gcode' },
+      { task_id: '3', task_name: 'c.gcode' },
+      { task_id: '4', task_name: 'd.gcode' },
+    ];
+    const requestCommand = vi.fn(async () => ({
+      ok: true as const,
+      data: {},
+      result: { error_code: 0, history_task_list: tasks },
+    }));
+    const { client, close } = await connectInMemory(baseStore(), {
+      isConnected: true,
+      requestCommand,
+    });
+
+    const res = await client.callTool({
+      name: 'print_history',
+      arguments: { offset: 1, limit: 2 },
+    });
+    expect(requestCommand).toHaveBeenCalledWith(1036, {}, 5000);
+    const parsed = JSON.parse((res.content as Array<{ text: string }>)[0].text);
+    expect(parsed).toEqual({
+      error_code: 0,
+      total: 4,
+      offset: 1,
+      limit: 2,
+      history_task_list: [
+        { task_id: '2', task_name: 'b.gcode' },
+        { task_id: '3', task_name: 'c.gcode' },
+      ],
     });
     await close();
   });

@@ -535,7 +535,7 @@ describe('MCP write payload fixes & schema bounds', () => {
     });
   });
 
-  it('start_print forwards sanitised slot_map config and refuses when a job is already active', async () => {
+  it('start_print nests sanitised slot_map config under config and refuses when a job is already active', async () => {
     const sid = await openSession(bearer(KEY));
     const ok = await call(
       sid,
@@ -554,9 +554,19 @@ describe('MCP write payload fixes & schema bounds', () => {
     expect(bridge.sendCommand).toHaveBeenCalledWith(1020, {
       filename: 'multi.gcode',
       storage_media: 'local',
-      slot_map: [{ t: 0, canvas_id: 0, tray_id: 2 }],
-      print_layout: 'A',
-      delay_video: true,
+      config: {
+        slot_map: [{ t: 0, canvas_id: 0, tray_id: 2 }],
+        print_layout: 'A',
+        delay_video: true,
+      },
+    });
+
+    bridge.sendCommand.mockClear();
+    const plain = await call(sid, 'start_print', { filename: 'plain.gcode' }, bearer(KEY));
+    expect(plain.msg.result.isError).toBeFalsy();
+    expect(bridge.sendCommand).toHaveBeenCalledWith(1020, {
+      filename: 'plain.gcode',
+      storage_media: 'local',
     });
 
     bridge.sendCommand.mockClear();
