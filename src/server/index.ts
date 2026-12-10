@@ -327,9 +327,12 @@ wsTransport.setServices({ telegram, aiMonitor });
 // Replies to requests the service itself made must not reach browsers:
 // - the precacher's own 1044 listings (ELEG-204) would replace a Files view;
 // - MCP-originated requests (`bridge.isInternalRequest`) belong to the MCP caller, not `/ws`.
+// An id only counts as ours when the reply arrived on our own client's topic: another client's
+// reply (vendor app, Home Assistant) with a colliding id is not ours to hide (ELEG-249).
 wsTransport.setInternalResponseFilter(
-  (method, data) =>
-    (Number(method) === 1044 && precacher.owns(data?.id)) || bridge.isInternalRequest(data?.id),
+  (method, data, ownClient) =>
+    ownClient &&
+    ((Number(method) === 1044 && precacher.owns(data?.id)) || bridge.isInternalRequest(data?.id)),
 );
 
 // Push print queue changes to browsers rather than having the card poll.

@@ -19,7 +19,7 @@ export interface MqttBridgeEvents {
   connected: [sn: string];
   disconnected: [];
   /** A method response from api_response topic */
-  response: [method: number, data: Record<string, unknown>];
+  response: [method: number, data: Record<string, unknown>, ownClient: boolean];
   /** A delta status update from api_status topic */
   status: [data: Record<string, unknown>];
   /** Raw MQTT message (for logging) */
@@ -315,10 +315,13 @@ export class MqttBridge extends EventEmitter {
       const method = data.method as number;
       // Only replies on OUR client topic can resolve our pending requests: `elegoo/#` stays
       // subscribed when the SN is known, so other clients' api_response frames arrive here too.
-      if (this.sn && topic === `elegoo/${this.sn}/${this.clientId}/api_response`) {
+      const ownClient = !!this.sn && topic === `elegoo/${this.sn}/${this.clientId}/api_response`;
+      if (ownClient) {
         this.resolvePendingRequest(data);
       }
-      this.emit('response', method, data);
+      // `ownClient` lets `/ws` tell a reply to OUR request from another client's reply whose id
+      // happens to collide with one of ours (ELEG-249).
+      this.emit('response', method, data, ownClient);
     } else if (topic.includes('/api_status')) {
       this.emit('status', data);
     }

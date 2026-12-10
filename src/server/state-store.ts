@@ -279,10 +279,10 @@ export class StateStore extends EventEmitter {
       this.emit('print_event', { type: 'disconnected' } satisfies PrintEvent);
     });
 
-    bridge.on('response', (method: number, data: Record<string, unknown>) => {
+    bridge.on('response', (method: number, data: Record<string, unknown>, ownClient?: boolean) => {
       this.handleResponse(method, data);
       // Forward raw response to WS clients — minus any auth token (ELEG-186)
-      this.emit('response', method, redactSecretPayload(method, data));
+      this.emit('response', method, redactSecretPayload(method, data), ownClient === true);
     });
 
     bridge.on('status', (data: Record<string, unknown>) => {

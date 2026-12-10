@@ -79,7 +79,7 @@ beforeAll(async () => {
     { serviceApiKey: '', cameraEnabled: false },
   );
   transport.setInternalResponseFilter(
-    (method, data) => Number(method) === 1044 && precacher.owns(data?.id),
+    (method, data, ownClient) => ownClient && Number(method) === 1044 && precacher.owns(data?.id),
   );
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
@@ -134,14 +134,29 @@ describe('1044 replies on /ws (ELEG-204, ELEG-206)', () => {
     // Relayed to onSent like every command, as index.ts wires it.
     precacher.onSent({ id: 4101, method: 1044, params: precacheListParams('local', '/') });
     precacher.onSent({ id: 4102, method: 1044, params: precacheListParams('u-disk', '/') });
-    store.emit('response', 1044, { id: 4101, result: { file_list: [] } });
-    store.emit('response', 1044, { id: 4102, result: { file_list: [] } });
+    store.emit('response', 1044, { id: 4101, result: { file_list: [] } }, true);
+    store.emit('response', 1044, { id: 4102, result: { file_list: [] } }, true);
     await fence();
     expect(broadcastFor(4101)).toEqual([]);
     expect(broadcastFor(4102)).toEqual([]);
     // The precacher listener ran first and consumed its pending ids; `owns` must outlive that.
     expect(precacher.owns(4101)).toBe(true);
     expect(precacher.owns(4102)).toBe(true);
+  });
+
+  it('a 1044 reply on a foreign client topic with an id the precacher owns is still broadcast (ELEG-249)', async () => {
+    // Leave idle, then re-enter it: the precache lists the local root and owns that id.
+    printerStatus = { machine_status: { status: 2 }, external_device: { u_disk: false } };
+    precacher.onStatus();
+    nextId = 4301;
+    printerStatus = { machine_status: { status: 1 }, external_device: { u_disk: false } };
+    precacher.onStatus();
+    precacher.onSent({ id: 4301, method: 1044, params: precacheListParams('local', '/') });
+    // Another client's reply (ownClient false) whose id collides with the precacher's own.
+    store.emit('response', 1044, { id: 4301, result: { file_list: [] } }, false);
+    await fence();
+    expect(precacher.owns(4301)).toBe(true);
+    expect(broadcastFor(4301)).toHaveLength(1);
   });
 
   it('a browser-originated 1044 reply is still broadcast', async () => {
@@ -223,8 +238,8 @@ describe('MCP-originated replies on /ws', () => {
       serviceApiKey: '',
       cameraEnabled: false,
     });
-    mcpWsTransport.setInternalResponseFilter((_method, data) =>
-      mcpBridge.isInternalRequest(data?.id),
+    mcpWsTransport.setInternalResponseFilter(
+      (_method, data, ownClient) => ownClient && mcpBridge.isInternalRequest(data?.id),
     );
     await new Promise<void>((resolve) => mcpHttp.listen(0, '127.0.0.1', resolve));
     const port = (mcpHttp.address() as AddressInfo).port;
@@ -344,5 +359,47 @@ describe('MCP-originated replies on /ws', () => {
     expect(wsResponsesFor(mcpReqId)).toEqual([]);
     expect(wsResponsesFor(mcpWriteId)).toEqual([]);
     expect(wsResponsesFor(browserId)).toHaveLength(1);
+  });
+
+  it('still broadcasts a reply on a foreign client topic whose id collides with an MCP request (ELEG-249)', async () => {
+    const mcpServer = createMcpServer(realStore, mcpBridge);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: 'ws-filter-foreign', version: '0.0.0' });
+    await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+
+    const storageCall = mcpClient.callTool({ name: 'storage_info', arguments: {} });
+    await new Promise((r) => setImmediate(r));
+    const mcpReq = published[published.length - 1];
+    expect(mcpReq.payload.method).toBe(1048);
+    const id = mcpReq.payload.id as number;
+    expect(mcpBridge.isInternalRequest(id)).toBe(true);
+
+    // Another client's reply (vendor app, Home Assistant) whose id collides with ours.
+    fakeMqtt.emit(
+      'message',
+      'elegoo/MCPSN/someotherclient/api_response',
+      Buffer.from(JSON.stringify({ id, method: 1048, result: { error_code: 0 } })),
+    );
+    await waitWs(() => wsResponsesFor(id).length === 1);
+
+    // Our own reply resolves the MCP call and stays off /ws; a browser frame fences it.
+    fakeMqtt.emit(
+      'message',
+      responseTopic,
+      Buffer.from(
+        JSON.stringify({ id, method: 1048, result: { error_code: 0, total: 8000, free: 4000 } }),
+      ),
+    );
+    expect((await storageCall).isError).toBeFalsy();
+    await Promise.all([mcpClient.close(), mcpServer.close()]);
+    const fenceId = mcpBridge.sendCommand(1048, { storage_media: 'local' })!;
+    fakeMqtt.emit(
+      'message',
+      responseTopic,
+      Buffer.from(JSON.stringify({ id: fenceId, method: 1048, result: { error_code: 0 } })),
+    );
+    await waitWs(() => wsResponsesFor(fenceId).length === 1);
+
+    expect(wsResponsesFor(id)).toHaveLength(1);
   });
 });
