@@ -18,7 +18,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { handleMcpRequest } from '../mcp-server.js';
+import { handleMcpRequest, type McpDeps } from '../mcp-server.js';
 import type { MqttBridge } from '../mqtt-bridge.js';
 import type { StateStore } from '../state-store.js';
 import { UNAUTHORIZED_MESSAGE } from '../write-auth.js';
@@ -31,6 +31,7 @@ const WRONG = 'x'.repeat(36);
 const bridge = {
   isConnected: true,
   sendCommand: vi.fn(),
+  requestCommand: vi.fn(async () => ({ ok: true as const, data: {}, result: {} })),
   enableVideoStreamSDCP: vi.fn(async () => ({ success: true })),
   enableVideoStreamMQTT: vi.fn(),
 };
@@ -40,6 +41,44 @@ const bridgeSpies = [
   bridge.enableVideoStreamMQTT,
 ];
 const callsToPrinter = () => bridgeSpies.reduce((n, s) => n + s.mock.calls.length, 0);
+
+const printQueue = {
+  snapshot: vi.fn(() => ({ items: [], active: null, hold: null, lastFinished: null })),
+  add: vi.fn((filename: string) => ({
+    ok: true as const,
+    item: { id: 'q1', filename, source: 'local', addedAt: 0 },
+  })),
+  remove: vi.fn(() => true),
+  move: vi.fn(() => true),
+  clear: vi.fn(),
+  resume: vi.fn(),
+  startNext: vi.fn(() => ({
+    ok: true as const,
+    item: { id: 'q1', filename: 'test.gcode', source: 'local', addedAt: 0 },
+  })),
+};
+const queueWriteSpies = [
+  printQueue.add,
+  printQueue.remove,
+  printQueue.move,
+  printQueue.clear,
+  printQueue.resume,
+  printQueue.startNext,
+];
+const queueWrites = () => queueWriteSpies.reduce((n, s) => n + s.mock.calls.length, 0);
+
+const reportCollector = {
+  listReports: vi.fn(async () => []),
+  getReport: vi.fn(async (id: string) => ({ id, filename: 'demo.gcode' })),
+  getActiveSummary: vi.fn(() => null),
+};
+
+const deps: McpDeps = {
+  config: { cameraEnabled: true } as McpDeps['config'],
+  printQueue: printQueue as unknown as McpDeps['printQueue'],
+  reportCollector: reportCollector as unknown as McpDeps['reportCollector'],
+  getSnapshotFn: vi.fn(async () => Buffer.from([0xff, 0xd8, 0xff, 0xd9])),
+};
 
 const store = {
   // `unknown`, not `null`: the print-guard cases below set a job status per test.
@@ -69,6 +108,7 @@ beforeAll(async () => {
       store as unknown as StateStore,
       bridge as unknown as MqttBridge,
       config.serviceApiKey,
+      deps,
     );
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -187,22 +227,52 @@ const GATED: Record<string, object> = {
   delete_file: { path: '/test.gcode' },
   load_filament: {},
   unload_filament: {},
+  load_tray: { canvas_id: 0, tray_id: 0 },
+  unload_tray: { canvas_id: 0, tray_id: 0 },
+  set_tray_filament: {
+    canvas_id: 0,
+    tray_id: 0,
+    brand: 'Generic',
+    filament_type: 'PLA',
+    filament_name: 'PLA Basic',
+    filament_color: '#FFFFFF',
+    filament_min_temp: 190,
+    filament_max_temp: 220,
+  },
   set_auto_refill: { enabled: false },
   enable_video_stream: {},
   send_command: { method: 1007 },
 };
 
+/** Local queue write tools: gated behind SERVICE_API_KEY, mutate PrintQueue rather than MQTT. */
+const GATED_QUEUE: Record<string, object> = {
+  queue_add: { filename: 'test.gcode' },
+  queue_remove: { id: 'q1' },
+  queue_move: { id: 'q1', index: 0 },
+  queue_clear: {},
+  queue_resume: {},
+  queue_start_next: { bed_cleared: true },
+};
+
 const OPEN: Record<string, object> = {
   status: {},
+  printer_overview: {},
   temperatures: {},
   print_progress: {},
   files: {},
+  get_file_detail: { filename: 'test.gcode' },
+  storage_info: {},
+  print_history: {},
   events: {},
   system_info: {},
   zones: {},
   layers: {},
   filament_usage: {},
   canvas_info: {},
+  camera_snapshot: {},
+  queue_status: {},
+  reports_list: {},
+  report_get: { id: 'r1' },
 };
 
 describe('the classification table', () => {
@@ -210,10 +280,47 @@ describe('the classification table', () => {
     const sid = await openSession(); // no key: tools/list must work without one
     const list = await post({ jsonrpc: '2.0', id: nextId++, method: 'tools/list' }, {}, sid);
     const registered: string[] = list.msg.result.tools.map((t: { name: string }) => t.name).sort();
-    const classified = [...Object.keys(GATED), ...Object.keys(OPEN)].sort();
+    const classified = [
+      ...Object.keys(GATED),
+      ...Object.keys(GATED_QUEUE),
+      ...Object.keys(OPEN),
+    ].sort();
     expect(registered).toEqual(classified);
-    expect(Object.keys(GATED)).toHaveLength(21);
-    expect(Object.keys(OPEN)).toHaveLength(10);
+    expect(Object.keys(GATED)).toHaveLength(24);
+    expect(Object.keys(GATED_QUEUE)).toHaveLength(6);
+    expect(Object.keys(OPEN)).toHaveLength(18);
+  });
+});
+
+describe.each(Object.entries(GATED_QUEUE))('gated queue: %s', (tool, args) => {
+  it('without a key: a tool error naming the key, and the queue is untouched', async () => {
+    const sid = await openSession();
+    const r = await call(sid, tool, args);
+    expect(queueWrites()).toBe(0);
+    expect(r.status).toBe(200);
+    expect(r.msg.result).toEqual(refusal(tool));
+  });
+
+  it('with the key: mutates the queue exactly once', async () => {
+    const sid = await openSession(bearer(KEY));
+    const r = await call(sid, tool, args, bearer(KEY));
+    expect(queueWrites()).toBe(1);
+    expect(r.msg.result.isError).toBeFalsy();
+  });
+
+  it('with a wrong key: HTTP 401, and the queue is untouched', async () => {
+    const sid = await openSession();
+    const r = await call(sid, tool, args, bearer(WRONG));
+    expect(queueWrites()).toBe(0);
+    expect(r.status).toBe(401);
+  });
+
+  it('with SERVICE_API_KEY unset: open (fail-open on upgrade)', async () => {
+    config.serviceApiKey = '';
+    const sid = await openSession();
+    const r = await call(sid, tool, args);
+    expect(queueWrites()).toBe(1);
+    expect(r.msg.result.isError).toBeFalsy();
   });
 });
 
@@ -327,7 +434,7 @@ describe('transport level', () => {
   it('initialize, tools/list and resources/read work without a key', async () => {
     const sid = await openSession();
     const tools = await post({ jsonrpc: '2.0', id: nextId++, method: 'tools/list' }, {}, sid);
-    expect(tools.msg.result.tools.length).toBe(31);
+    expect(tools.msg.result.tools.length).toBe(48);
     const res = await post(
       {
         jsonrpc: '2.0',
@@ -368,6 +475,8 @@ const REFUSED_MID_PRINT: Array<[string, object, string]> = [
   ['set_temperature', { nozzle: 210, bed: 0 }, 'turning a heater off'], // mixed: all or nothing
   ['load_filament', {}, 'loading filament'],
   ['unload_filament', {}, 'unloading filament'],
+  ['load_tray', { canvas_id: 0, tray_id: 1 }, 'loading a tray'],
+  ['unload_tray', { canvas_id: 0, tray_id: 1 }, 'unloading a tray'],
   ['auto_level', {}, 'auto-levelling'],
   ['vibration_calibrate', {}, 'vibration calibration'],
   ['pid_calibrate', {}, 'PID calibration'],
@@ -412,5 +521,136 @@ describe('the print guard', () => {
     const r = await call(sid, tool, args, bearer(KEY));
     expect(r.msg.result.isError).toBeFalsy();
     expect(bridge.sendCommand.mock.calls).toEqual([[method, params]]);
+  });
+});
+
+describe('MCP write payload fixes & schema bounds', () => {
+  it('delete_file sends file_path as a string array (method 1047)', async () => {
+    const sid = await openSession(bearer(KEY));
+    const r = await call(sid, 'delete_file', { path: '/old.gcode', source: 'local' }, bearer(KEY));
+    expect(r.msg.result.isError).toBeFalsy();
+    expect(bridge.sendCommand).toHaveBeenCalledWith(1047, {
+      storage_media: 'local',
+      file_path: ['/old.gcode'],
+    });
+  });
+
+  it('start_print nests sanitised slot_map config under config and refuses when a job is already active', async () => {
+    const sid = await openSession(bearer(KEY));
+    const ok = await call(
+      sid,
+      'start_print',
+      {
+        filename: 'multi.gcode',
+        config: {
+          slot_map: [{ t: 0, canvas_id: 0, tray_id: 2 }],
+          print_layout: 'A',
+          delay_video: true,
+        },
+      },
+      bearer(KEY),
+    );
+    expect(ok.msg.result.isError).toBeFalsy();
+    expect(bridge.sendCommand).toHaveBeenCalledWith(1020, {
+      filename: 'multi.gcode',
+      storage_media: 'local',
+      config: {
+        slot_map: [{ t: 0, canvas_id: 0, tray_id: 2 }],
+        print_layout: 'A',
+        delay_video: true,
+      },
+    });
+
+    bridge.sendCommand.mockClear();
+    const plain = await call(sid, 'start_print', { filename: 'plain.gcode' }, bearer(KEY));
+    expect(plain.msg.result.isError).toBeFalsy();
+    expect(bridge.sendCommand).toHaveBeenCalledWith(1020, {
+      filename: 'plain.gcode',
+      storage_media: 'local',
+    });
+
+    bridge.sendCommand.mockClear();
+    store.status = job(2);
+    const refused = await call(sid, 'start_print', { filename: 'other.gcode' }, bearer(KEY));
+    expect(refused.msg.result.isError).toBe(true);
+    expect(bridge.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('set_tray_filament normalises hex color and rejects min > max temp', async () => {
+    const sid = await openSession(bearer(KEY));
+    const bad = await call(
+      sid,
+      'set_tray_filament',
+      {
+        canvas_id: 0,
+        tray_id: 1,
+        brand: 'Generic',
+        filament_type: 'PA6-CF',
+        filament_name: 'PA6-CF',
+        filament_color: 'ff00aa',
+        filament_min_temp: 300,
+        filament_max_temp: 250,
+      },
+      bearer(KEY),
+    );
+    expect(bad.msg.result.isError).toBe(true);
+    expect(bridge.sendCommand).not.toHaveBeenCalled();
+
+    const good = await call(
+      sid,
+      'set_tray_filament',
+      {
+        canvas_id: 0,
+        tray_id: 1,
+        brand: 'Generic',
+        filament_type: 'PA6-CF',
+        filament_name: 'PA6-CF',
+        filament_color: 'ff00aa',
+        filament_min_temp: 270,
+        filament_max_temp: 300,
+      },
+      bearer(KEY),
+    );
+    expect(good.msg.result.isError).toBeFalsy();
+    expect(bridge.sendCommand).toHaveBeenCalledWith(2003, {
+      canvas_id: 0,
+      tray_id: 1,
+      brand: 'Generic',
+      filament_type: 'PA6-CF',
+      filament_name: 'PA6-CF',
+      filament_code: '',
+      filament_color: '#FF00AA',
+      filament_min_temp: 270,
+      filament_max_temp: 300,
+    });
+  });
+
+  it('enforces Zod bounds on fan, set_temperature, move, and rejects non-object send_command params', async () => {
+    const sid = await openSession(bearer(KEY));
+    const badFan = await call(sid, 'fan', { name: 'part', speed: 150 }, bearer(KEY));
+    expect(badFan.msg.result?.isError || badFan.msg.error).toBeTruthy();
+
+    const badTemp = await call(sid, 'set_temperature', { nozzle: 400 }, bearer(KEY));
+    expect(badTemp.msg.result?.isError || badTemp.msg.error).toBeTruthy();
+
+    const badMove = await call(sid, 'move', { axis: 'x', distance: 500 }, bearer(KEY));
+    expect(badMove.msg.result?.isError || badMove.msg.error).toBeTruthy();
+
+    const badJson = await call(sid, 'send_command', { method: 1001, params: 'null' }, bearer(KEY));
+    expect(badJson.msg.result.isError).toBe(true);
+    expect(bridge.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('send_command awaits requestCommand when wait_ms > 0', async () => {
+    bridge.requestCommand.mockResolvedValueOnce({
+      ok: true,
+      data: {},
+      result: { total: 4096, free: 2048 },
+    });
+    const sid = await openSession(bearer(KEY));
+    const r = await call(sid, 'send_command', { method: 1048, wait_ms: 2000 }, bearer(KEY));
+    expect(r.msg.result.isError).toBeFalsy();
+    expect(bridge.requestCommand).toHaveBeenCalledWith(1048, {}, 2000);
+    expect(JSON.parse(r.msg.result.content[0].text)).toEqual({ total: 4096, free: 2048 });
   });
 });

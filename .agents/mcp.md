@@ -17,8 +17,8 @@ when reading a stack trace or an error message.
 - **Per-session server instance**, all sharing the one `StateStore` and `MqttBridge`
   from `src/server/index.ts` — so a tool never opens its own printer connection (see
   [architecture.md](architecture.md)).
-- **6 resources** (`printer://status|files|metrics|events|system|zones`) and **31
-  tools**, grouped in `MCP.md` as read-only / control / print management / maintenance.
+- **6 resources** (`printer://status|files|metrics|events|system|zones`) and **48
+  tools**, grouped in `MCP.md` as read-only / control / print management / maintenance / file & filament / print queue / camera & advanced.
 
 Connecting a client locally:
 

@@ -253,7 +253,7 @@ const httpServer = createServer((req, res) => {
         config.corsPolicy,
         req.headers.origin,
         'GET, POST, DELETE, OPTIONS',
-        'Content-Type, Authorization, mcp-session-id',
+        'Content-Type, Authorization, X-Api-Key, mcp-session-id',
         'mcp-session-id',
       ),
     );
@@ -262,7 +262,12 @@ const httpServer = createServer((req, res) => {
       res.end();
       return;
     }
-    handleMcpRequest(req, res, store, bridge, config.serviceApiKey).catch((err) => {
+    handleMcpRequest(req, res, store, bridge, config.serviceApiKey, {
+      config,
+      aiMonitor,
+      reportCollector,
+      printQueue,
+    }).catch((err) => {
       log.error('MCP request error:', err);
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -319,10 +324,12 @@ const wsTransport = new WebSocketTransport(httpServer, store, bridge, config);
 // Provide service references for status panel
 wsTransport.setServices({ telegram, aiMonitor });
 
-// The precacher's own local-root listing (ELEG-204) must not reach browsers: it would
-// replace a Files view that is showing a USB drive or a subfolder.
+// Replies to requests the service itself made must not reach browsers:
+// - the precacher's own 1044 listings (ELEG-204) would replace a Files view;
+// - MCP-originated requests (`bridge.isInternalRequest`) belong to the MCP caller, not `/ws`.
 wsTransport.setInternalResponseFilter(
-  (method, data) => Number(method) === 1044 && precacher.owns(data?.id),
+  (method, data) =>
+    (Number(method) === 1044 && precacher.owns(data?.id)) || bridge.isInternalRequest(data?.id),
 );
 
 // Push print queue changes to browsers rather than having the card poll.
