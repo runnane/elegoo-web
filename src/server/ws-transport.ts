@@ -71,8 +71,9 @@ export class WebSocketTransport {
   private statusInterval: ReturnType<typeof setInterval> | null = null;
   private services: ServiceStatusProvider = { telegram: null, aiMonitor: null };
   private startTime = Date.now();
-  private isInternalResponse: ((method: number, data: Record<string, unknown>) => boolean) | null =
-    null;
+  private isInternalResponse:
+    | ((method: number, data: Record<string, unknown>, ownClient: boolean) => boolean)
+    | null = null;
 
   constructor(
     server: Server,
@@ -106,9 +107,9 @@ export class WebSocketTransport {
     });
 
     // Forward events from state store to all WS clients
-    store.on('response', (method: number, data: Record<string, unknown>) => {
+    store.on('response', (method: number, data: Record<string, unknown>, ownClient?: boolean) => {
       // A reply to a request the service itself made is not for the browsers (ELEG-204).
-      if (this.isInternalResponse?.(method, data)) return;
+      if (this.isInternalResponse?.(method, data, ownClient === true)) return;
       this.broadcast({ type: 'response', method, data });
     });
 
@@ -190,7 +191,7 @@ export class WebSocketTransport {
    * (ELEG-204: the precacher's own 1044 listing would replace the Files view).
    */
   setInternalResponseFilter(
-    isInternal: (method: number, data: Record<string, unknown>) => boolean,
+    isInternal: (method: number, data: Record<string, unknown>, ownClient: boolean) => boolean,
   ): void {
     this.isInternalResponse = isInternal;
   }
