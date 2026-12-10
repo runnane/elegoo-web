@@ -32,6 +32,11 @@ overrides:
   qs: '>=6.16.1'
   body-parser: '>=2.4.0'
   fast-uri: '>=3.1.5'
+  # Also via the sdk (its stdio transport). GHSA-ghv9-86vm-4v8m (critical) and
+  # GHSA-w3gc-668g-rf8f (high): command injection when spawning batch files, Windows
+  # only, fixed in 7.1.0 and 7.1.1; 7.1.2 fixes a 7.1.0 regression (ELEG-243). Caret,
+  # not >=: 8.0.0 exists and is ESM-only with named exports, a major the sdk never declared.
+  cross-spawn: '^7.1.2'
   # 10.7.1 closes four SSRF/trust-boundary classifier advisories (ELEG-117). RUNTIME:
   # express-rate-limit (via the sdk) and socks both resolve it.
   ip-address: '>=10.7.1'

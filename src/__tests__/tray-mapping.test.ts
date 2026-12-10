@@ -28,7 +28,7 @@ describe('needsTrayMapping (ELEG-113)', () => {
   });
 
   // The case behind GitHub #135: a canvas_list is reported but nothing in it is usable,
-  // so every colour would be unmappable and ▶ Print refused.
+  // so every colour would be unmappable and 🖨️ Print refused.
   it('does not map when the only Canvas unit is disconnected, even with loaded trays', () => {
     const c = canvas({ canvas_id: 0, connected: 0, tray_list: [tray(0, 1), tray(1, 1)] });
     expect(needsTrayMapping(c, 1)).toBe(false);

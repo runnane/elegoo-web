@@ -11,6 +11,10 @@ import { classifyCommandOutcome, ERROR_CODE_NAMES, type MqttPhase, mqttPhase } f
 
 const log = getLogger('MQTT');
 
+/** Client-facing SDCP video-stream errors: fixed text, never an exception's (ELEG-238). */
+export const SDCP_ERROR_CREATE = 'Could not open the SDCP WebSocket (see the service log)';
+export const SDCP_ERROR_CONNECT = 'SDCP connection failed (see the service log)';
+
 export interface MqttBridgeEvents {
   connected: [sn: string];
   disconnected: [];
@@ -69,6 +73,8 @@ export class MqttBridge extends EventEmitter {
   /** The delayed connect() scheduled by a heartbeat-forced reconnect. */
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private sawPrinterMessage = false;
+  /** Foreign register_response topics on our SN already logged (ELEG-247); never reset. */
+  private readonly ignoredRegisterTopics = new Set<string>();
   private commandGuard: CommandGuard | null = null;
   private pendingRequests = new Map<number, PendingRequest>();
   /**
@@ -254,7 +260,23 @@ export class MqttBridge extends EventEmitter {
       // vendor app, Home Assistant, a second instance). Taken as ours, a foreign success
       // re-ran init and emitted `connected` again (another Telegram "Printer connected"),
       // and a foreign `code: 3` marked us rejected (ELEG-189, from PR #158).
-      if (topic !== `elegoo/${this.sn}/${this.requestId}/register_response`) return;
+      if (topic !== `elegoo/${this.sn}/${this.requestId}/register_response`) {
+        // Ignored, but not silently when it is on our own SN: a firmware that answers on
+        // another topic would otherwise leave only "Retrying registration..." in the
+        // journal (ELEG-247). Once per distinct topic, so a foreign client re-registering
+        // every few seconds does not flood the log. Topic, error and code only.
+        if (
+          this.sn &&
+          topic.startsWith(`elegoo/${this.sn}/`) &&
+          !this.ignoredRegisterTopics.has(topic)
+        ) {
+          this.ignoredRegisterTopics.add(topic);
+          log.info(
+            `Ignoring register_response on another client's topic ${topic} (error=${String(data.error)}, code=${String(data.code)})`,
+          );
+        }
+        return;
+      }
       if (data.error === 'ok') {
         // A repeated success for a session already up is not a new connection.
         if (this._connected) return;
@@ -643,6 +665,10 @@ export class MqttBridge extends EventEmitter {
    * Option 1a: Send CmdVideoStreamControl via SDCP WebSocket (port 3030).
    * This is what the official Elegoo app does on every connect.
    * Returns a promise that resolves with the result.
+   *
+   * `error` goes to an HTTP client verbatim, so it is always one of the fixed strings
+   * below. The underlying exception text (which can name the printer's address and
+   * port, or carry a stack) goes to the log only (ELEG-238, CodeQL stack-trace-exposure).
    */
   enableVideoStreamSDCP(): Promise<{ success: boolean; videoUrl?: string; error?: string }> {
     const url = `ws://${this.printerIp}:3030/websocket`;
@@ -655,7 +681,7 @@ export class MqttBridge extends EventEmitter {
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         log.warn(`[VideoStream] SDCP: failed to create WebSocket: ${msg}`);
-        resolve({ success: false, error: msg });
+        resolve({ success: false, error: SDCP_ERROR_CREATE });
         return;
       }
 
@@ -705,7 +731,7 @@ export class MqttBridge extends EventEmitter {
       ws.on('error', (err: Error) => {
         log.warn(`[VideoStream] SDCP: error: ${err.message}`);
         clearTimeout(timeout);
-        resolve({ success: false, error: err.message });
+        resolve({ success: false, error: SDCP_ERROR_CONNECT });
       });
 
       ws.on('close', () => {

@@ -6,8 +6,8 @@
  * whenever the queue changes and its row buttons are handled by one delegated listener.
  *
  * **"Start next" opens the existing print dialog** for the head job — the same filament
- * mapping, plate and timelapse options as the Files card's ▶ — with a bed-clear checkbox
- * the human must tick. Its ▶ Print posts the dialog's 1020 `config` to
+ * mapping, plate and timelapse options as the Files card's 🖨️ button — with a bed-clear checkbox
+ * the human must tick. Its 🖨️ Print posts the dialog's 1020 `config` to
  * `/api/queue/start-next`, and the service decides whether it may start. Nothing in this
  * module or the service starts a job without that click.
  */
@@ -88,7 +88,7 @@ export function bindPrintQueue(client: CommandSender, state: PrinterState): void
   if (!container || !list) return;
 
   container.innerHTML = `
-    <button type="button" class="btn btn-sm btn-primary" id="print-queue-start" disabled>▶ Start next…</button>
+    <button type="button" class="btn btn-sm btn-primary" id="print-queue-start" disabled>🖨️ Start next…</button>
     <button type="button" class="btn btn-sm btn-ghost hidden" id="print-queue-resume">⏯ Resume queue</button>
     <button type="button" class="btn btn-sm btn-ghost" id="print-queue-clear" disabled>Clear</button>
     <div class="print-queue-hint" id="print-queue-hint" aria-live="polite"></div>`;

@@ -745,9 +745,14 @@ export const EXCEPTION_NAMES: Record<number, string> = {
   1262: 'Canvas: Cutter Exception',
   1263: 'Canvas: Filament Tangling',
   1264: 'External Filament Blockage',
+  1265: 'Toolhead Filament Detection Failed — Possible Jam',
+  1266: 'Abnormal Toolhead Filament Sensor Trigger',
+  1267: 'Abnormal Toolhead Filament Sensor Trigger',
   1300: 'Print File Unavailable',
   1301: 'Spaghetti Detected',
   1302: 'Print Defect Detected',
+  2002: 'Cloud Access Failed',
+  2003: 'Cloud Initialization Data Retrieval Failed',
 };
 
 // Critical exceptions that typically halt the printer

@@ -1,6 +1,6 @@
 /** Settings panel — persistent card layout + Telegram config */
 
-import { $, escapeHtml, fetchTimeout } from './helpers';
+import { $, escapeAttr, escapeHtml, fetchTimeout } from './helpers';
 import { type CardLayout, CARD_NAMES, defaultCardLayout, normaliseCardLayout } from './card-layout';
 import { toast } from './toast';
 import { confirmDialog } from './confirm-dialog';
@@ -669,11 +669,11 @@ function renderAILabelEditor(container: HTMLElement, labels: AILabelConfig[]): v
       <div class="ai-label-config-row" data-idx="${idx}">
         <div class="ai-label-config-field ai-label-config-label">
           <label>Label</label>
-          <textarea class="settings-input ai-lc-label" rows="3" data-idx="${idx}" title="${lc.label}">${lc.label}</textarea>
+          <textarea class="settings-input ai-lc-label" rows="3" data-idx="${idx}" title="${escapeAttr(lc.label)}">${escapeHtml(lc.label)}</textarea>
         </div>
         <div class="ai-label-config-field">
           <label>Issue Type</label>
-          <input type="text" class="settings-input ai-lc-issue" value="${lc.issueType}" data-idx="${idx}" placeholder="e.g. spaghetti">
+          <input type="text" class="settings-input ai-lc-issue" value="${escapeAttr(lc.issueType)}" data-idx="${idx}" placeholder="e.g. spaghetti">
         </div>
         <div class="ai-label-config-field">
           <label>Group</label>
@@ -685,11 +685,11 @@ function renderAILabelEditor(container: HTMLElement, labels: AILabelConfig[]): v
         </div>
         <div class="ai-label-config-field ai-label-config-num">
           <label>Warn @</label>
-          <input type="number" class="settings-input ai-lc-warn" value="${lc.warnThreshold}" data-idx="${idx}" min="0" max="1" step="0.05">
+          <input type="number" class="settings-input ai-lc-warn" value="${Number(lc.warnThreshold)}" data-idx="${idx}" min="0" max="1" step="0.05">
         </div>
         <div class="ai-label-config-field ai-label-config-num">
           <label>Crit @</label>
-          <input type="number" class="settings-input ai-lc-crit" value="${lc.critThreshold}" data-idx="${idx}" min="0" max="1" step="0.05">
+          <input type="number" class="settings-input ai-lc-crit" value="${Number(lc.critThreshold)}" data-idx="${idx}" min="0" max="1" step="0.05">
         </div>
         <div class="ai-label-config-field ai-label-config-delete">
           <label>&nbsp;</label>

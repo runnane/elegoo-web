@@ -36,6 +36,7 @@ import { getBuildInfo } from './build-info.js';
 import { disabledUpdateStatus, type UpdateChecker } from './update-check.js';
 import { applyCors, corsHeaders } from './cors.js';
 import { guardHttp } from './write-auth.js';
+import { multipartBoundary } from './http-text.js';
 import { captureLogDir, gcodeCacheDir } from './data-paths.js';
 import {
   LOCAL_STORAGE,
@@ -1711,9 +1712,13 @@ export function createRestRouter(
           res.writeHead(result.success ? 200 : 502, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         })
-        .catch((err) => {
+        .catch((err: unknown) => {
+          // Log the detail; the client gets a fixed message (ELEG-238).
+          log.error(
+            `SDCP video stream enable failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
           res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: false, error: err.message }));
+          res.end(JSON.stringify({ success: false, error: 'Internal error' }));
         });
       return;
     }
@@ -1883,8 +1888,8 @@ export function createRestRouter(
 
       // Parse multipart boundary from Content-Type
       const contentType = req.headers['content-type'] || '';
-      const boundaryMatch = contentType.match(/boundary=(.+?)(?:;|$)/);
-      if (!boundaryMatch) {
+      const boundary = multipartBoundary(contentType);
+      if (boundary === null) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Missing multipart boundary' }));
         return;
@@ -1909,7 +1914,6 @@ export function createRestRouter(
           const body = Buffer.concat(chunks);
 
           // Extract the file from multipart data
-          const boundary = boundaryMatch[1];
           const { fileName, fileData } = parseMultipart(body, boundary);
           if (!fileName || !fileData) {
             res.writeHead(400, { 'Content-Type': 'application/json' });

@@ -40,6 +40,11 @@ on:
       - package.json
   workflow_dispatch:
 
+# Least privilege for GITHUB_TOKEN (ELEG-239, CodeQL actions/missing-workflow-permissions).
+# The job reads the tree and writes only to $GITHUB_STEP_SUMMARY, which needs no scope.
+permissions:
+  contents: read
+
 jobs:
   audit:
     runs-on: ubuntu-latest

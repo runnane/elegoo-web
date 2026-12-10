@@ -205,8 +205,9 @@ emergency stop, G-code, file/queue/history/webcam changes, restarts) with Moonra
 `moonraker_api_key` option and it sends it in `server.connection.identify`. HTTP clients
 send it as `X-Api-Key` (or `Authorization: Bearer`). **Mainsail and Fluidd connect
 read-only**: neither can send a static API key, so they show status, temperatures, files
-and the camera, and their controls are refused. Whether Fluidd gets a write path is a
-separate decision (ELEG-145).
+and the camera, and their controls are refused. That is deliberate (ELEG-145): there is no
+Moonraker login and no IP allowlist to give them one. To control the printer, use the web
+UI, KlipperScreen or a slicer, which all present the key.
 
 ### Slicers (OctoPrint host)
 
