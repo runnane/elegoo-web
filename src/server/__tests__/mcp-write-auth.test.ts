@@ -17,7 +17,7 @@
  */
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleMcpRequest, type McpDeps } from '../mcp-server.js';
 import type { MqttBridge } from '../mqtt-bridge.js';
 import type { StateStore } from '../state-store.js';
@@ -31,7 +31,11 @@ const WRONG = 'x'.repeat(36);
 const bridge = {
   isConnected: true,
   sendCommand: vi.fn(),
-  requestCommand: vi.fn(async () => ({ ok: true as const, data: {}, result: {} })),
+  requestCommand: vi.fn(async (_method: number, _params: Record<string, unknown>) => ({
+    ok: true as const,
+    data: {},
+    result: {},
+  })),
   enableVideoStreamSDCP: vi.fn(async () => ({ success: true })),
   enableVideoStreamMQTT: vi.fn(),
 };
@@ -40,7 +44,12 @@ const bridgeSpies = [
   bridge.enableVideoStreamSDCP,
   bridge.enableVideoStreamMQTT,
 ];
-const callsToPrinter = () => bridgeSpies.reduce((n, s) => n + s.mock.calls.length, 0);
+/** `start_print` waits for its reply, so its write goes through `requestCommand`, as reads do. */
+const START_PRINT = 1020;
+const startsSent = () =>
+  bridge.requestCommand.mock.calls.filter(([method]) => method === START_PRINT);
+const callsToPrinter = () =>
+  bridgeSpies.reduce((n, s) => n + s.mock.calls.length, 0) + startsSent().length;
 
 const printQueue = {
   snapshot: vi.fn(() => ({ items: [], active: null, hold: null, lastFinished: null })),
@@ -551,7 +560,7 @@ describe('MCP write payload fixes & schema bounds', () => {
       bearer(KEY),
     );
     expect(ok.msg.result.isError).toBeFalsy();
-    expect(bridge.sendCommand).toHaveBeenCalledWith(1020, {
+    expect(startsSent()[0][1]).toEqual({
       filename: 'multi.gcode',
       storage_media: 'local',
       config: {
@@ -561,19 +570,175 @@ describe('MCP write payload fixes & schema bounds', () => {
       },
     });
 
-    bridge.sendCommand.mockClear();
+    bridge.requestCommand.mockClear();
     const plain = await call(sid, 'start_print', { filename: 'plain.gcode' }, bearer(KEY));
     expect(plain.msg.result.isError).toBeFalsy();
-    expect(bridge.sendCommand).toHaveBeenCalledWith(1020, {
-      filename: 'plain.gcode',
-      storage_media: 'local',
-    });
+    expect(startsSent()[0][1]).toEqual({ filename: 'plain.gcode', storage_media: 'local' });
 
-    bridge.sendCommand.mockClear();
+    bridge.requestCommand.mockClear();
     store.status = job(2);
     const refused = await call(sid, 'start_print', { filename: 'other.gcode' }, bearer(KEY));
     expect(refused.msg.result.isError).toBe(true);
-    expect(bridge.sendCommand).not.toHaveBeenCalled();
+    expect(startsSent()).toHaveLength(0);
+    store.status = job(1);
+  });
+
+  it('start_print refuses a slot that is empty or holds the wrong material, and sends nothing', async () => {
+    const tray = (tray_id: number, status: number, filament_type: string) => ({
+      tray_id,
+      status,
+      filament_type,
+      filament_name: filament_type,
+      filament_color: '#FFFFFF',
+    });
+    bridge.requestCommand.mockImplementation(async (method: number) => ({
+      ok: true as const,
+      data: {},
+      result:
+        method === 2005
+          ? {
+              canvas_info: {
+                canvas_list: [
+                  {
+                    canvas_id: 0,
+                    connected: 1,
+                    tray_list: [tray(0, 1, 'PLA'), tray(1, 0, 'PLA'), tray(2, 2, 'ABS')],
+                  },
+                ],
+              },
+            }
+          : {},
+    }));
+    try {
+      const sid = await openSession(bearer(KEY));
+      const start = (args: Record<string, unknown>) =>
+        call(sid, 'start_print', { filename: 'hood.gcode', ...args }, bearer(KEY));
+      for (const args of [{}, { slot: 2 }, { slot: 1, expect_material: 'ABS' }]) {
+        expect((await start(args)).msg.result.isError).toBe(true);
+      }
+      expect(startsSent()).toHaveLength(0);
+
+      const ok = await start({ slot: 3, expect_material: 'ABS' });
+      expect(ok.msg.result.content[0].text).toContain('slot 3 (ABS #FFFFFF)');
+      expect(startsSent()[0][1]).toMatchObject({
+        config: { slot_map: [{ t: 0, canvas_id: 0, tray_id: 2 }] },
+      });
+    } finally {
+      bridge.requestCommand.mockImplementation(async () => ({
+        ok: true as const,
+        data: {},
+        result: {},
+      }));
+    }
+  });
+
+  describe('start_print when things change underneath it', () => {
+    type Reply = Awaited<ReturnType<typeof bridge.requestCommand>>;
+    const reply = (method: number, by: Record<number, () => unknown>) =>
+      (by[method]?.() ?? { ok: true, data: {}, result: {} }) as Reply;
+    const start = async (sid: string) =>
+      (await call(sid, 'start_print', { filename: 'hood.gcode' }, bearer(KEY))).msg.result;
+
+    afterEach(() => {
+      bridge.requestCommand.mockImplementation(async (m) => reply(m, {}));
+      store.status = null;
+      (store as { canvas: unknown }).canvas = null;
+    });
+
+    it('sends nothing if a job began while the slots were being read', async () => {
+      const sid = await openSession(bearer(KEY));
+      bridge.requestCommand.mockImplementation(async (m) => {
+        if (m === 2005) store.status = job(2);
+        return reply(m, {});
+      });
+      expect((await start(sid)).isError).toBe(true);
+      expect(startsSent()).toHaveLength(0);
+    });
+
+    it('sends one start when two arrive together', async () => {
+      const [a, b] = [await openSession(bearer(KEY)), await openSession(bearer(KEY))];
+      bridge.requestCommand.mockImplementation(async (m) => {
+        await new Promise((r) => setTimeout(r, 30));
+        return reply(m, {});
+      });
+      const results = await Promise.all([start(a), start(b)]);
+      expect(results.filter((r) => r.isError)).toHaveLength(1);
+      expect(startsSent()).toHaveLength(1);
+    });
+
+    it('does not fall back to remembered slots when the reply has none', async () => {
+      const sid = await openSession(bearer(KEY));
+      (store as { canvas: unknown }).canvas = { canvas_list: [] };
+      expect((await start(sid)).content[0].text).toContain('could not read the CANVAS slots');
+      expect(startsSent()).toHaveLength(0);
+    });
+
+    it('refuses when the slots cannot be read at all, unless told to skip the check', async () => {
+      const sid = await openSession(bearer(KEY));
+      bridge.requestCommand.mockImplementation(async (m) =>
+        reply(m, { 2005: () => ({ ok: false, error: 'Busy', errorCode: 1009 }) }),
+      );
+      expect((await start(sid)).isError).toBe(true);
+      expect(startsSent()).toHaveLength(0);
+      const args = { filename: 'hood.gcode', skip_slot_check: true };
+      const config = { slot_map: [{ t: 0, canvas_id: 0, tray_id: 1 }] };
+      for (const named of [{ slot: 2 }, { config }]) {
+        const r = await call(sid, 'start_print', { ...args, ...named }, bearer(KEY));
+        expect(r.msg.result.isError).toBe(true);
+      }
+      expect(startsSent()).toHaveLength(0);
+      const skipped = await call(sid, 'start_print', args, bearer(KEY));
+      expect(skipped.msg.result.isError).toBeFalsy();
+      expect(startsSent()).toHaveLength(1);
+    });
+
+    it('goes by the material in the file, and refuses when that cannot be read', async () => {
+      const sid = await openSession(bearer(KEY));
+      const tray = (tray_id: number, name: string) => ({
+        tray_id,
+        status: 1,
+        filament_type: name,
+        filament_name: name,
+      });
+      const slots = {
+        canvas_list: [{ canvas_id: 0, connected: 1, tray_list: [tray(0, 'PLA'), tray(1, 'ABS')] }],
+      };
+      const printer = (detail: () => unknown) =>
+        bridge.requestCommand.mockImplementation(async (m) =>
+          reply(m, {
+            2005: () => ({ ok: true, data: {}, result: { canvas_info: slots } }),
+            1046: detail,
+          }),
+        );
+      const args = { filename: 'hood.gcode', slot: 1 };
+      const inSlot1 = async (more: object = {}) =>
+        (await call(sid, 'start_print', { ...args, ...more }, bearer(KEY))).msg.result;
+
+      printer(() => ({ ok: false, error: 'Timed out' }));
+      expect((await inSlot1()).content[0].text).toContain('could not read which materials');
+      printer(() => ({ ok: true, data: {}, result: { color_map: [{ t: 0, name: 'ABS' }] } }));
+      expect((await inSlot1()).content[0].text).toContain('PLA, not ABS');
+      expect(startsSent()).toHaveLength(0);
+
+      expect((await start(sid)).content[0].text).toContain('slot 2 (ABS');
+      expect(startsSent()[0][1]).toMatchObject({
+        config: { slot_map: [{ t: 0, canvas_id: 0, tray_id: 1 }] },
+      });
+      printer(() => ({ ok: false, error: 'Timed out' }));
+      expect((await inSlot1({ skip_slot_check: true })).isError).toBeFalsy();
+    });
+
+    it('calls a start unconfirmed when the connection drops, refused only on an error code', async () => {
+      const sid = await openSession(bearer(KEY));
+      bridge.requestCommand.mockImplementation(async (m) =>
+        reply(m, { 1020: () => ({ ok: false, error: 'Connection closed' }) }),
+      );
+      expect((await start(sid)).content[0].text).toContain('may be printing');
+      bridge.requestCommand.mockImplementation(async (m) =>
+        reply(m, { 1020: () => ({ ok: false, error: 'Busy', errorCode: 1009 }) }),
+      );
+      expect((await start(sid)).content[0].text).toContain('refused to start');
+    });
   });
 
   it('set_tray_filament normalises hex color and rejects min > max temp', async () => {
