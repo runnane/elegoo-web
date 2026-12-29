@@ -47,6 +47,47 @@ function makePresets(file = join(dir, 'connection-presets.json')): ConnectionPre
   );
 }
 
+describe('following the printer to a new address', () => {
+  const NEW_IP = '192.0.2.22';
+
+  it('moves the env printer and its own camera, and writes nothing', () => {
+    const presets = makePresets();
+    presets.rememberIp(ENV_PRESET_ID, NEW_IP);
+    expect(presets.active().ip).toBe(NEW_IP);
+    expect(presets.cameraUrlFor(presets.active())).toBe(`http://${NEW_IP}:8080`);
+    expect(existsSync(join(dir, 'connection-presets.json'))).toBe(false);
+    expect(makePresets().active().ip).toBe(ENV_IP);
+  });
+
+  it.each([
+    [`http://${ENV_IP}/stream`, `http://${NEW_IP}/stream`],
+    [`http://${ENV_IP}0/stream`, `http://${ENV_IP}0/stream`],
+    ['http://198.51.100.5:8080/', 'http://198.51.100.5:8080/'],
+  ])('CAMERA_URL %s becomes %s', (cameraUrl, expected) => {
+    const env = { ip: ENV_IP, password: ENV_PASSWORD, sn: '', cameraUrl };
+    const presets = new ConnectionPresets(env, join(dir, 'p.json'));
+    presets.rememberIp(ENV_PRESET_ID, NEW_IP);
+    expect(presets.cameraUrlFor(presets.active())).toBe(expected);
+  });
+
+  it('forgets the new address of a saved preset on restart, even if presets were saved since', () => {
+    const presets = makePresets();
+    const { id } = presets.add({ name: 'Workshop', ip: '198.51.100.20' });
+    presets.rememberIp(id, '198.51.100.21');
+    expect(presets.get(id)).toMatchObject({ ip: '198.51.100.21', configuredIp: '198.51.100.20' });
+    presets.add({ name: 'Attic', ip: '198.51.100.30' });
+    expect(makePresets().get(id)?.ip).toBe('198.51.100.20');
+  });
+
+  it('refuses a new preset at the old or the new address of a moved printer', () => {
+    const presets = makePresets();
+    presets.rememberIp(ENV_PRESET_ID, NEW_IP);
+    for (const ip of [ENV_IP, NEW_IP]) {
+      expect(() => presets.add({ name: 'Other', ip })).toThrow(/already exists/);
+    }
+  });
+});
+
 describe('where presets live', () => {
   it('stores them under DATA_DIR, not the working directory, and reloads them', () => {
     initDataPaths(dir);

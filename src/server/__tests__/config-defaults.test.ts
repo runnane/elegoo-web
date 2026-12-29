@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { loadConfig } from '../config.js';
+import { loadConfig, printerKey } from '../config.js';
 
 /**
  * Defaults, which are the part of `config.ts` a user actually meets (ELEG-72).
@@ -23,6 +23,21 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env = ORIGINAL;
+});
+
+describe('following the printer (PRINTER_AUTO_LOCATE)', () => {
+  it('is off unless asked for', () => {
+    expect(loadConfig().printerAutoLocate).toBe(false);
+    process.env.PRINTER_AUTO_LOCATE = 'true';
+    expect(loadConfig().printerAutoLocate).toBe(true);
+  });
+
+  it('files caches under the configured address, also after a move', () => {
+    const config = loadConfig();
+    expect(printerKey(config)).toBe('192.0.2.10');
+    const moved = { ...config, printerIp: '192.0.2.22', printerCacheKey: '192.0.2.10' };
+    expect(printerKey(moved)).toBe('192.0.2.10');
+  });
 });
 
 describe('AI defaults', () => {

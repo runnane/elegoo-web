@@ -11,6 +11,8 @@ import {
 export interface ServiceConfig {
   // Printer
   printerIp: string;
+  /** Names the printer in caches. Unlike `printerIp`, it survives a DHCP move. See `printerKey`. */
+  printerCacheKey?: string;
   printerPassword: string;
   /**
    * Optional serial-number override. Normally discovered and then cached, but a
@@ -67,6 +69,8 @@ export interface ServiceConfig {
    * the key (ELEG-139); this flag still applies on top of it.
    */
   connectionPresetsApi: boolean;
+  /** Follow the printer to a new DHCP address by its serial number. See `printer-locator.ts`. */
+  printerAutoLocate: boolean;
 
   // AI monitoring (optional)
   aiEnabled: boolean;
@@ -252,6 +256,7 @@ export function loadConfig(): ServiceConfig {
     dataDir: env('DATA_DIR') || './data',
     moonrakerPort,
     connectionPresetsApi: env(CONNECTION_PRESETS_API_ENV) === 'true',
+    printerAutoLocate: env('PRINTER_AUTO_LOCATE') === 'true',
 
     // AI monitoring
     aiEnabled: env('AI_ENABLED') === 'true',
@@ -279,4 +284,9 @@ export function loadConfig(): ServiceConfig {
     updateCheckRepo,
     updateCheckIntervalHours,
   };
+}
+
+/** What cached files and listings are filed under: the printer, not its current address. */
+export function printerKey(config: Pick<ServiceConfig, 'printerIp' | 'printerCacheKey'>): string {
+  return config.printerCacheKey ?? config.printerIp;
 }
