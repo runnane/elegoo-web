@@ -84,8 +84,7 @@ export type StartRefusal =
   | 'stale';
 
 export type StartResult =
-  | { ok: true; item: QueueItem }
-  | { ok: false; code: StartRefusal; message: string };
+  { ok: true; item: QueueItem } | { ok: false; code: StartRefusal; message: string };
 
 export type AddResult = { ok: true; item: QueueItem } | { ok: false; message: string };
 
