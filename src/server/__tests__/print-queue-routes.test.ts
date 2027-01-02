@@ -36,6 +36,7 @@ beforeEach(() => {
     {
       sendCommand: (method, params) => {
         if (method === 1020) starts.push(params);
+        return starts.length;
       },
     },
     join(dir, 'print-queue.json'),
