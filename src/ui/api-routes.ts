@@ -55,7 +55,12 @@ export const REST_ROUTES: readonly ApiRoute[] = [
   r('GET', '/api/timelapse/video', 'Stream a timelapse video from the printer (?url=)'),
   r('GET', '/api/config/telegram', 'Telegram bot config'),
   r('POST', '/api/config/telegram', 'Update Telegram progress interval'),
-  r('GET', '/api/config/webhook', 'Webhook state: enabled, signed, last delivery (never the URL)'),
+  r(
+    'GET',
+    '/api/config/webhook',
+    'Webhook state: enabled, format, signed, last delivery (never the URL)',
+  ),
+  r('POST', '/api/config/webhook/test', 'Send a test notification to the configured webhook'),
   r('GET', '/api/config/ai-labels', 'AI label configurations'),
   r('POST', '/api/config/ai-labels', 'Update AI label configs'),
   r('DELETE', '/api/config/ai-labels', 'Reset AI labels to defaults'),

@@ -18,6 +18,12 @@ import { setTimeout as sleep } from 'timers/promises';
 import type { AIAlert, AIHealth } from './ai-monitor.js';
 import { getLogger } from './logger.js';
 import type { PrintEvent } from './state-store.js';
+import {
+  formatWebhookRequest,
+  type ResolvedWebhookFormat,
+  resolveWebhookFormat,
+  type WebhookFormatSetting,
+} from './webhook-format.js';
 
 const log = getLogger('Webhook');
 
@@ -26,6 +32,8 @@ export const SIGNATURE_HEADER = 'X-Elegoo-Web-Signature';
 export const WEBHOOK_QUEUE_MAX = 50;
 /** Waits before the second and the third attempt; their count bounds the retries. */
 export const WEBHOOK_BACKOFF_MS: readonly number[] = [1_000, 5_000];
+/** Minimum interval between manual `POST /api/config/webhook/test` sends. */
+export const WEBHOOK_TEST_COOLDOWN_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 5_000;
 
 /** What can be notified: the store's own events, plus the AI monitor's two. */
@@ -45,13 +53,21 @@ export interface WebhookPayload {
 /** The body of `GET /api/config/webhook`. Deliberately no URL and no host. */
 export interface WebhookStatus {
   enabled: boolean;
+  format: ResolvedWebhookFormat | null;
   signed: boolean;
   /** Outcome of the last finished delivery; `status` is null when nothing answered. */
   lastDelivery: { at: string; ok: boolean; status: number | null } | null;
 }
 
+export interface WebhookTestResult {
+  ok: boolean;
+  status: number | null;
+  rateLimited?: boolean;
+}
+
 export const DISABLED_WEBHOOK_STATUS: WebhookStatus = {
   enabled: false,
+  format: null,
   signed: false,
   lastDelivery: null,
 };
@@ -134,6 +150,8 @@ function describeFetchError(err: unknown): string {
 
 export interface WebhookNotifierOptions {
   url: string;
+  /** Payload format: `auto` (default), `json`, `discord`, `slack`, or `text`. */
+  format?: WebhookFormatSetting;
   /** Empty means unsigned. */
   secret?: string;
   fetchFn?: typeof fetch;
@@ -144,6 +162,7 @@ export interface WebhookNotifierOptions {
 
 export class WebhookNotifier {
   private readonly url: string;
+  private readonly format: ResolvedWebhookFormat;
   private readonly secret: string;
   private readonly fetchFn: typeof fetch;
   private readonly nowFn: () => number;
@@ -152,10 +171,13 @@ export class WebhookNotifier {
   private readonly stopController = new AbortController();
   private queue: WebhookPayload[] = [];
   private sending = false;
+  private testing = false;
+  private lastTestAt: number | null = null;
   private lastDelivery: WebhookStatus['lastDelivery'] = null;
 
   constructor(options: WebhookNotifierOptions) {
     this.url = options.url;
+    this.format = resolveWebhookFormat(options.url, options.format ?? 'auto');
     this.secret = options.secret ?? '';
     this.fetchFn = options.fetchFn ?? fetch;
     this.nowFn = options.nowFn ?? (() => Date.now());
@@ -181,7 +203,54 @@ export class WebhookNotifier {
   }
 
   getStatus(): WebhookStatus {
-    return { enabled: true, signed: this.secret !== '', lastDelivery: this.lastDelivery };
+    return {
+      enabled: true,
+      format: this.format,
+      signed: this.secret !== '',
+      lastDelivery: this.lastDelivery,
+    };
+  }
+
+  /**
+   * Sends a single test notification immediately (no retry backoff) and updates `lastDelivery`.
+   * Rate-limited so the test route cannot flood the configured receiver.
+   */
+  async sendTest(): Promise<WebhookTestResult> {
+    if (this.stopController.signal.aborted) {
+      return { ok: false, status: null };
+    }
+    const now = this.nowFn();
+    if (
+      this.testing ||
+      (this.lastTestAt !== null && now - this.lastTestAt < WEBHOOK_TEST_COOLDOWN_MS)
+    ) {
+      return { ok: false, status: null, rateLimited: true };
+    }
+    this.testing = true;
+    this.lastTestAt = now;
+    try {
+      const payload: WebhookPayload = {
+        version: PAYLOAD_VERSION,
+        event: 'test',
+        timestamp: new Date(now).toISOString(),
+        data: {},
+      };
+      const { status, failure } = await this.attempt(payload);
+      if (this.stopController.signal.aborted) {
+        return { ok: false, status: null };
+      }
+      this.lastDelivery = {
+        at: new Date(this.nowFn()).toISOString(),
+        ok: failure === null,
+        status,
+      };
+      if (failure !== null) {
+        log.warn(`Delivery of test failed: ${failure}`);
+      }
+      return { ok: failure === null, status };
+    } finally {
+      this.testing = false;
+    }
   }
 
   /** Drop what is queued and abort the request or the wait in progress. */
@@ -205,11 +274,10 @@ export class WebhookNotifier {
 
   private async deliver(payload: WebhookPayload): Promise<void> {
     const { signal } = this.stopController;
-    const body = JSON.stringify(payload);
     const maxAttempts = WEBHOOK_BACKOFF_MS.length + 1;
 
     for (let attempt = 1; ; attempt++) {
-      const { status, failure } = await this.attempt(body);
+      const { status, failure } = await this.attempt(payload);
       if (signal.aborted) return;
 
       const retryable = status === null || status === 429 || status >= 500;
@@ -232,17 +300,21 @@ export class WebhookNotifier {
   }
 
   /** One request. `failure` is null on a 2xx, else a description that is safe to log. */
-  private async attempt(body: string): Promise<{ status: number | null; failure: string | null }> {
+  private async attempt(
+    payload: WebhookPayload,
+  ): Promise<{ status: number | null; failure: string | null }> {
+    const formatted = formatWebhookRequest(payload, this.format);
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
+      'Content-Type': formatted.contentType,
       'User-Agent': 'elegoo-web-webhook',
+      ...formatted.extraHeaders,
     };
-    if (this.secret) headers[SIGNATURE_HEADER] = signWebhookBody(body, this.secret);
+    if (this.secret) headers[SIGNATURE_HEADER] = signWebhookBody(formatted.body, this.secret);
     try {
       const res = await this.fetchFn(this.url, {
         method: 'POST',
         headers,
-        body,
+        body: formatted.body,
         // The configured address is the only one that may receive this.
         redirect: 'error',
         signal: AbortSignal.any([
@@ -265,12 +337,13 @@ export class WebhookNotifier {
  */
 export function createWebhookNotifier(
   store: EventEmitter,
-  config: { webhookUrl: string; webhookSecret: string },
+  config: { webhookUrl: string; webhookSecret: string; webhookFormat?: WebhookFormatSetting },
   overrides: Pick<WebhookNotifierOptions, 'fetchFn' | 'nowFn' | 'delayFn'> = {},
 ): WebhookNotifier | null {
   if (!config.webhookUrl) return null;
   const notifier = new WebhookNotifier({
     url: config.webhookUrl,
+    format: config.webhookFormat,
     secret: config.webhookSecret,
     ...overrides,
   });

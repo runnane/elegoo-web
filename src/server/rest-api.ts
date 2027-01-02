@@ -1504,6 +1504,37 @@ export function createRestRouter(
       return;
     }
 
+    // Send one test notification to the configured WEBHOOK_URL (gated by SERVICE_API_KEY via guardHttp).
+    if (url === '/api/config/webhook/test' && req.method === 'POST') {
+      if (!webhook) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Webhook is not configured' }));
+        return;
+      }
+      webhook
+        .sendTest()
+        .then((result) => {
+          if (result.rateLimited) {
+            res.writeHead(429, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: 'Test notification was just sent; wait a few seconds before trying again',
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: result.ok, status: result.status }));
+        })
+        .catch(() => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Could not send test notification' }));
+          }
+        });
+      return;
+    }
+
     // AI label config — GET (read) POST (update) DELETE (reset to defaults)
     if (url === '/api/config/ai-labels') {
       if (req.method === 'GET') {

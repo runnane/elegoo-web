@@ -297,7 +297,7 @@ function buildSettingsHTML(content: HTMLElement): void {
 
     <section class="settings-section">
       <h3>Webhook</h3>
-      <p class="settings-hint">Sends print events and AI alerts as JSON to an address of your choice. Configured via environment variables in <code>.env</code>; requires a service restart.</p>
+      <p class="settings-hint">Sends print events and AI alerts as JSON, Discord embeds, Slack-compatible messages, or plain text. Configured via environment variables in <code>.env</code>; requires a service restart.</p>
       <div id="settings-webhook-status">
         <div class="settings-hint">Loading...</div>
       </div>
