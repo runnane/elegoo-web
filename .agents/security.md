@@ -211,7 +211,8 @@ get this right.
   `StateStore` passes every forwarded payload through `redactSecretPayload`
   (`src/server/secret-payload.ts`): for those methods only `id`, `method` and
   `error_code` survive. Nothing in the repo sends them, but another broker client, a `/ws`
-  command frame or MCP `send_command` can. A new consumer of raw payloads reads them from
+  command frame or MCP `send_command` can. `MqttBridge.requestCommand` hands a reply straight
+  to its caller, past `StateStore`, so it redacts it itself (ELEG-248). A new consumer of raw payloads reads them from
   `StateStore`'s events, never from the bridge directly, or it bypasses the redaction.
   Until ELEG-186 the store also copied a 1050 reply's `url` into a field sent to every
   browser (`videoUrl`, now `timelapseUrl` and fed by 1051 only).

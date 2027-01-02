@@ -5,6 +5,7 @@ import type mqtt from 'mqtt';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMcpServer, type McpDeps } from '../mcp-server.js';
 import { MqttBridge, type MqttConnectFn } from '../mqtt-bridge.js';
+import { REDACTED } from '../secret-payload.js';
 import type { StateStore } from '../state-store.js';
 
 function makeFakeMqtt() {
@@ -323,6 +324,57 @@ describe('MqttBridge.requestCommand', () => {
     const reply = await promise;
     expect(reply.ok).toBe(false);
     if (!reply.ok) expect(reply.timedOut).toBe(true);
+    bridge.disconnect();
+  });
+});
+
+describe('send_command with wait_ms', () => {
+  /** Call the tool with the write scope, and answer what it publishes with `result`. */
+  async function callAndReply(method: number, result: Record<string, unknown>) {
+    const { bridge, fakeClient, published, responseTopic } = makeFakeMqtt();
+    const server = createMcpServer({ status: null } as unknown as StateStore, bridge);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const send = clientTransport.send.bind(clientTransport);
+    clientTransport.send = (msg, opts) =>
+      send(msg, { ...opts, authInfo: { token: '', clientId: 'test', scopes: ['printer:write'] } });
+    const client = new Client({ name: 'mcp-tools-test', version: '0.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const call = client.callTool({ name: 'send_command', arguments: { method, wait_ms: 2000 } });
+    await vi.waitFor(() => expect(published.at(-1)?.payload.method).toBe(method));
+    const { id } = published.at(-1)!.payload;
+    fakeClient.emit('message', responseTopic, Buffer.from(JSON.stringify({ id, method, result })));
+    const res = await call;
+    await Promise.all([client.close(), server.close()]);
+    bridge.disconnect();
+    return { res, text: (res.content as { text: string }[])[0].text };
+  }
+
+  // The reply shape of 1050 is not documented, so the fake token sits at two depths.
+  it.each([1049, 1050, 1053])('never returns the token in a reply to %i', async (method) => {
+    const token = `tok-${Math.random().toString(36).slice(2)}`;
+    const { res, text } = await callAndReply(method, { error_code: 0, token, a: { b: [token] } });
+    expect(res.isError).toBeFalsy();
+    expect(text).not.toContain(token);
+    expect(JSON.parse(text)).toEqual({ error_code: 0, token: REDACTED, a: { b: [REDACTED] } });
+  });
+
+  it('returns any other reply unchanged', async () => {
+    const { text } = await callAndReply(1048, { error_code: 0, total: 8_000, free: 4_000 });
+    expect(JSON.parse(text)).toEqual({ error_code: 0, total: 8_000, free: 4_000 });
+  });
+
+  it('redacts both halves of the reply requestCommand hands its caller', async () => {
+    const { bridge, fakeClient, published, responseTopic } = makeFakeMqtt();
+    const promise = bridge.requestCommand(1050, {}, 2000);
+    const { id } = published.at(-1)!.payload;
+    const reply = { id, method: 1050, result: { error_code: 0, token: 'generated' } };
+    fakeClient.emit('message', responseTopic, Buffer.from(JSON.stringify(reply)));
+    expect(await promise).toEqual({
+      ok: true,
+      data: { id, method: 1050, result: { error_code: 0, token: REDACTED } },
+      result: { error_code: 0, token: REDACTED },
+    });
     bridge.disconnect();
   });
 });

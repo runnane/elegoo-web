@@ -12,7 +12,8 @@
  *
  * Nothing in this repo sends any of them, but another client on the broker (or a `/ws`
  * command frame, or MCP `send_command`) can, and whatever comes back would be fanned out.
- * So `StateStore` passes every forwarded payload through `redactSecretPayload` first.
+ * So `StateStore` passes every forwarded payload through `redactSecretPayload` first, and
+ * `MqttBridge.requestCommand` does the same to the reply it hands its caller (ELEG-248).
  *
  * The redaction is default-deny inside the payload: `id` and `method` survive at the top
  * level and `error_code` at any depth, so the log viewer can still label the line and say

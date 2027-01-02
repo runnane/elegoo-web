@@ -7,6 +7,7 @@ import mqtt from 'mqtt';
 import { EventEmitter } from 'events';
 import WebSocket from 'ws';
 import { getLogger } from './logger.js';
+import { redactSecretPayload } from './secret-payload.js';
 import { classifyCommandOutcome, ERROR_CODE_NAMES, type MqttPhase, mqttPhase } from '../types.js';
 
 const log = getLogger('MQTT');
@@ -581,7 +582,13 @@ export class MqttBridge extends EventEmitter {
       entry.resolve({ ok: false, errorCode: code, error: `${label} (code ${code})` });
       return;
     }
-    entry.resolve({ ok: true, data, result: rawResult });
+    // This reply goes to the caller without passing `StateStore`, so the printer's auth token
+    // is redacted here too (ELEG-248). The raw payload still reaches `StateStore` untouched.
+    entry.resolve({
+      ok: true,
+      data: redactSecretPayload(entry.method, data),
+      result: redactSecretPayload(entry.method, { result: rawResult }).result,
+    });
   }
 
   private failPendingRequests(reason: string): void {
