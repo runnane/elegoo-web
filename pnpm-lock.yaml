@@ -97,8 +97,8 @@ importers:
         specifier: ^31.0.1
         version: 31.0.1(@noble/hashes@2.4.0)
       knip:
-        specifier: ^6.58.0
-        version: 6.58.0
+        specifier: ^6.59.0
+        version: 6.59.0
       release-it:
         specifier: ^21.3.0
         version: 21.3.0(@types/node@22.20.7)(magicast@0.5.5)(supports-color@11.0.0)
@@ -2102,8 +2102,8 @@ packages:
   json-with-bigint@3.5.12:
     resolution: {integrity: sha512-uwbF/wSSuOgC7qqlq27Xp5B6a2MHVug3t0idZdTqu0JnlFvgJuH7ju+KAk/J06C7GfhoYy2gnb9wz2INqcne7w==}
 
-  knip@6.58.0:
-    resolution: {integrity: sha512-8nsR2coSp3AS4uFclRFVX5DOAS3Fi9SFhPUj3ztW2M+xKzfVP7xXqx9drWlcOFj9hLACQt6rhVtmcjCiiGIHpg==}
+  knip@6.59.0:
+    resolution: {integrity: sha512-go++yOJs8hIFiCAz/XqazSyreUFOhv/daDOVhSqv6eL3P0ZI6iSHqRq7NneMVmuflP3HnZoOlCGoR++1ZzE9qw==}
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
 
@@ -4707,7 +4707,7 @@ snapshots:
 
   json-with-bigint@3.5.12: {}
 
-  knip@6.58.0:
+  knip@6.59.0:
     dependencies:
       formatly: 0.14.1
       get-tsconfig: 4.14.8
