@@ -35,6 +35,7 @@ import { handlePrintQueueRequest } from './print-queue-routes.js';
 import { generateReportPDF } from './print-report-pdf.js';
 import { getBuildInfo } from './build-info.js';
 import { disabledUpdateStatus, type UpdateChecker } from './update-check.js';
+import { DISABLED_WEBHOOK_STATUS, type WebhookNotifier } from './webhook-notifier.js';
 import { applyCors, corsHeaders } from './cors.js';
 import { guardHttp } from './write-auth.js';
 import { multipartBoundary } from './http-text.js';
@@ -1258,6 +1259,8 @@ export function createRestRouter(
    * the route answers "disabled". There is deliberately no fallback construction here.
    */
   updateChecker?: UpdateChecker | null,
+  /** `/api/config/webhook` (ELEG-252); `null` or omitted answers "disabled". */
+  webhook?: WebhookNotifier | null,
 ) {
   overlayStore = store;
   if (bridge) {
@@ -1490,6 +1493,14 @@ export function createRestRouter(
         });
         return;
       }
+    }
+
+    // Webhook state (ELEG-252) — read-only, and an open read, so never the URL or its host.
+    // There is no write: a URL set over the API would aim the service at any address.
+    if (url === '/api/config/webhook' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(webhook?.getStatus() ?? DISABLED_WEBHOOK_STATUS));
+      return;
     }
 
     // AI label config — GET (read) POST (update) DELETE (reset to defaults)

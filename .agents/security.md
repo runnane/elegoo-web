@@ -212,6 +212,19 @@ get this right.
   `StateStore`'s events, never from the bridge directly, or it bypasses the redaction.
   Until ELEG-186 the store also copied a 1050 reply's `url` into a field sent to every
   browser (`videoUrl`, now `timelapseUrl` and fed by 1051 only).
+- **The webhook is an outbound call to an address the operator chose** (ELEG-252,
+  `src/server/webhook-notifier.ts`), off unless `WEBHOOK_URL` is set. Four rules hold it:
+  - **The URL is a secret**, like `WEBHOOK_SECRET`: Discord- and Slack-style URLs carry
+    their token. It is not logged, quoted in a boot error or returned by
+    `GET /api/config/webhook`. A failed `fetch` can carry the URL or its host in the error's
+    message or cause, so only a system error code or a fixed word is logged.
+  - **Env only.** A URL writable over the API would let anyone who can reach the service
+    aim its requests at internal addresses. Private addresses are allowed in the env value
+    on purpose: a receiver on the same LAN is the normal case. Redirects are refused.
+  - **The payload is picked field by field, never spread**, so a field added to an event
+    later is not leaked. No serial, address, token or image. Free text from the AI backends
+    and the camera fetch is left out, because their error text can quote an address.
+  - **It never delays the state stream**: a bounded queue, one request in flight.
 - **Committed files carry placeholders only** — `.env.example`,
   `docker-compose.example.yml`, `contrib/install.sh`'s generated default `.env`, any
   fixture. This repo is **public**: a committed secret is published, and rotating it is

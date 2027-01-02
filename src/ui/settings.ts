@@ -16,6 +16,7 @@ import { syncMobileNavWithTab, tagMobileCards } from './mobile-nav';
 import { syncTabHash } from './tab-route';
 import { API_KEY_SECTION, apiWrite, getApiKey, setApiKey } from './api-key';
 import { loadUpdateStatus } from './update-status';
+import { loadWebhookStatus } from './webhook-status';
 
 const STORAGE_KEY = 'elegoo-web-card-layout';
 
@@ -295,6 +296,14 @@ function buildSettingsHTML(content: HTMLElement): void {
     </section>
 
     <section class="settings-section">
+      <h3>Webhook</h3>
+      <p class="settings-hint">Sends print events and AI alerts as JSON to an address of your choice. Configured via environment variables in <code>.env</code>; requires a service restart.</p>
+      <div id="settings-webhook-status">
+        <div class="settings-hint">Loading...</div>
+      </div>
+    </section>
+
+    <section class="settings-section">
       <h3>AI Local Labels</h3>
       <p class="settings-hint">Customize the CLIP/SigLIP classification labels, their severity types, and detection thresholds.</p>
       <div id="settings-ai-labels">
@@ -531,6 +540,9 @@ function buildSettingsHTML(content: HTMLElement): void {
 
   // Load telegram status
   loadTelegramStatus();
+  // Load read-only webhook status (ELEG-252)
+  const webhookRoot = $('settings-webhook-status');
+  if (webhookRoot) void loadWebhookStatus(webhookRoot);
   // Load AI label configs
   loadAILabels();
   // Load read-only update status (ELEG-217)

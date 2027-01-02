@@ -31,6 +31,11 @@ services:
       # TELEGRAM_CHAT_ID: ""
       # PROGRESS_INTERVAL: "25"          # Notify every N% (default: 25)
 
+      # ── Optional: Webhook notifications (off unless a URL is set) ──
+      # A JSON POST for print events and AI alerts; the payload is in the README.
+      # WEBHOOK_URL: ""                  # http(s) URL. Treat it as a secret
+      # WEBHOOK_SECRET: ""               # Optional: signs each request (HMAC-SHA256)
+
       # ── Optional: AI print monitoring ─────────────────
       # AI_ENABLED: "false"              # Enable AI monitoring (default: false)
       # AI_LOCAL_ENABLED: "true"         # Local CLIP/SigLIP model (default: true)
