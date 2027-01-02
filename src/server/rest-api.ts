@@ -29,6 +29,7 @@ import type { ServiceConfig } from './config.js';
 import type { AIMonitor, AILabelConfig } from './ai-monitor.js';
 import type { PrintReportCollector } from './print-report-collector.js';
 import type { MqttBridge } from './mqtt-bridge.js';
+import { connectionInfo } from './connection-info.js';
 import type { PrintQueue } from './print-queue.js';
 import { handlePrintQueueRequest } from './print-queue-routes.js';
 import { generateReportPDF } from './print-report-pdf.js';
@@ -1359,6 +1360,9 @@ export function createRestRouter(
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
+          // The fields below are the last known values and stay as they were when the
+          // connection drops: `connection.live` is false from then on.
+          connection: connectionInfo(_bridge),
           attributes: store.attributes,
           status: store.status,
           canvas: store.canvas,
