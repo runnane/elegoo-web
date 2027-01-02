@@ -160,7 +160,8 @@ recreated — about 200 MB and roughly 95 seconds here, and a good deal slower o
 | `TELEGRAM_ALLOWED_CHAT_IDS` | `TELEGRAM_CHAT_ID` | Comma-separated numeric sender ids permitted to **issue** bot commands. Anyone else is ignored silently |
 | `TELEGRAM_CONNECTION_NOTIFICATIONS` | `true` | Set to `false` to stop only the "Printer connected" / "Printer disconnected" messages. Print notifications and bot commands are unaffected |
 | `PROGRESS_INTERVAL` | `25` | Notify every N% progress |
-| `WEBHOOK_URL` | — (off) | `http(s)` URL that gets a JSON `POST` for print events and AI alerts — see [Webhook](#webhook). Unset means nothing is sent. Anything else, or a URL with `user:password@` in it, fails boot. Never logged or shown: treat it as a secret |
+| `WEBHOOK_URL` | — (off) | `http(s)` URL that gets a `POST` for print events and AI alerts — see [Webhook](#webhook). Unset means nothing is sent. Anything else, or a URL with `user:password@` in it, fails boot. Never logged or shown: treat it as a secret |
+| `WEBHOOK_FORMAT` | `auto` | Payload format: `auto` (detects Discord, Slack, Google Chat, and ntfy.sh from `WEBHOOK_URL`, otherwise `json`), `json`, `discord`, `slack`, or `text` |
 | `WEBHOOK_SECRET` | — (unsigned) | Signs each webhook request with HMAC-SHA256 in the `X-Elegoo-Web-Signature` header |
 | `DATA_DIR` | `./data` | Data directory for state, reports, logs |
 | `AI_ENABLED` | `false` | Enable AI print monitoring |
@@ -223,22 +224,35 @@ happens:
 | `error` | `codes` (numbers), `names` (texts, in the same order) |
 | `ai_alert` | `status` (`warning` or `critical`), `issues` (`type` and `confidence` 0-1 each), `consecutiveWarnings` |
 | `ai_degraded` | `reason` (`camera_unavailable`, `camera_disabled` or `frame_fetch_error`), `since` (time or `null`) — the AI monitor gets no frames and is not watching |
+| `test` | — (empty object; triggered manually via `POST /api/config/webhook/test` or **Settings → Webhook → Send test**) |
 
 `version` changes only if an existing field does; new fields and events can be added under
 `1`. The body never holds the printer's serial number or address, a token or an image. Joining
 a print that was already running when the service started is not sent as `print_started`.
+
+#### Webhook formats (`WEBHOOK_FORMAT`)
+
+Default is `auto`, which selects the format from `WEBHOOK_URL` and falls back to `json`:
+
+| Format | Used for | Body |
+|--------|----------|------|
+| `json` | Home Assistant, n8n, Node-RED, custom HTTP receivers (fallback for `auto`) | Versioned JSON above (`application/json`) |
+| `discord` | Discord incoming webhooks (`discord.com/api/webhooks/…`, auto-detected) | Rich embed JSON with `allowed_mentions: { parse: [] }` so filenames cannot ping a channel (`application/json`) |
+| `slack` | Slack (`hooks.slack.com`), Google Chat (`chat.googleapis.com/v1/spaces/…`), Discord `/slack` (auto-detected), plus Mattermost and Rocket.Chat via `WEBHOOK_FORMAT=slack` | `{ "text": "…" }` (`application/json`) |
+| `text` | `ntfy.sh` (auto-detected), self-hosted ntfy or plain-text receivers via `WEBHOOK_FORMAT=text` | Plain UTF-8 message (`text/plain; charset=utf-8`) with a `Title` header |
+
+Every format is built from the same privacy-filtered event fields as `json`.
 
 Each request has 5 seconds to answer. A network error, a `429` or a `5xx` is tried up to
 three times in all; any other error status is final. A redirect is never followed: it counts
 as a network error, so use the receiver's final address. Events are
 sent one at a time, in order, and at most 50 wait, the oldest being dropped first. A retry
 sends the identical body, so a receiver can see the same event twice. **Settings → Webhook**
-shows how the last delivery went.
+shows the active format, how the last delivery went, and a **Send test** button (`POST /api/config/webhook/test`, rate-limited to once per 5 seconds and gated by `SERVICE_API_KEY` when set).
 
 With `WEBHOOK_SECRET` set, `X-Elegoo-Web-Signature` is `sha256=` followed by the hex
-HMAC-SHA256 of the raw request body. Compute the same over the bytes you received, before
-parsing them, and compare. The format is this service's own: a receiver that expects its own
-format, such as a Discord or Slack incoming webhook, needs something in between.
+HMAC-SHA256 of the raw request body sent (for any format). Compute the same over the bytes
+you received, before parsing them, and compare.
 
 ### Moonraker clients
 
@@ -353,6 +367,7 @@ src/
 │   ├── logger.ts            # Winston structured logging with rotation
 │   ├── telegram.ts          # Telegram bot notifications
 │   ├── webhook-notifier.ts  # Opt-in webhook notifications
+│   ├── webhook-format.ts    # Webhook payload formatters (json/discord/slack/text)
 │   ├── allowlist.ts         # Who may talk to the Telegram bot
 │   ├── ai-monitor.ts        # AI print monitoring (SigLIP + VLM + motion)
 │   ├── moonraker-compat.ts  # Moonraker API compatibility

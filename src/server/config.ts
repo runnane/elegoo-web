@@ -7,6 +7,7 @@ import {
   DEFAULT_UPDATE_CHECK_REPO,
   isValidGithubRepo,
 } from './update-check.js';
+import { parseWebhookFormat, type WebhookFormatSetting } from './webhook-format.js';
 
 export interface ServiceConfig {
   // Printer
@@ -64,6 +65,8 @@ export interface ServiceConfig {
    * API. **Never log it, return it, or put it in an error**: webhook URLs carry tokens.
    */
   webhookUrl: string;
+  /** Payload format: `auto` (default), `json`, `discord`, `slack`, or `text`. */
+  webhookFormat: WebhookFormatSetting;
   /** HMAC key for the webhook's signature header; empty means unsigned. Same rule. */
   webhookSecret: string;
 
@@ -286,6 +289,7 @@ export function loadConfig(): ServiceConfig {
     telegramAllowedChatIds,
     progressInterval: parseInt(env('PROGRESS_INTERVAL', '25'), 10) || 25,
     webhookUrl: parseWebhookUrl(process.env.WEBHOOK_URL),
+    webhookFormat: parseWebhookFormat(process.env.WEBHOOK_FORMAT),
     webhookSecret: env('WEBHOOK_SECRET'),
     dataDir: env('DATA_DIR') || './data',
     moonrakerPort,

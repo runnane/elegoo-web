@@ -226,7 +226,11 @@ get this right.
     on purpose: a receiver on the same LAN is the normal case. Redirects are refused.
   - **The payload is picked field by field, never spread**, so a field added to an event
     later is not leaked. No serial, address, token or image. Free text from the AI backends
-    and the camera fetch is left out, because their error text can quote an address.
+    and the camera fetch is left out, because their error text can quote an address. Every
+    output format (`json`, `discord`, `slack`, `text`) is derived solely from that filtered
+    payload; Discord payloads also set `allowed_mentions: { parse: [] }` so filenames cannot
+    ping a channel. `POST /api/config/webhook/test` only sends to the env-configured URL,
+    is rate-limited, and is gated by `SERVICE_API_KEY` like every other `/api/*` write.
   - **It never delays the state stream**: a bounded queue, one request in flight.
 - **Committed files carry placeholders only** — `.env.example`,
   `docker-compose.example.yml`, `contrib/install.sh`'s generated default `.env`, any

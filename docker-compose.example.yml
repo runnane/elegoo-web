@@ -32,8 +32,9 @@ services:
       # PROGRESS_INTERVAL: "25"          # Notify every N% (default: 25)
 
       # ── Optional: Webhook notifications (off unless a URL is set) ──
-      # A JSON POST for print events and AI alerts; the payload is in the README.
+      # Sends print events and AI alerts; format auto-detects Discord/Slack/ntfy or uses JSON.
       # WEBHOOK_URL: ""                  # http(s) URL. Treat it as a secret
+      # WEBHOOK_FORMAT: "auto"           # auto | json | discord | slack | text
       # WEBHOOK_SECRET: ""               # Optional: signs each request (HMAC-SHA256)
 
       # ── Optional: AI print monitoring ─────────────────

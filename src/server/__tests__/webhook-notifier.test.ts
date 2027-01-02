@@ -9,10 +9,12 @@ import { createRestRouter } from '../rest-api.js';
 import type { PrintEvent, StateStore } from '../state-store.js';
 import {
   createWebhookNotifier,
+  SIGNATURE_HEADER,
   signWebhookBody,
   toWebhookPayload,
   WEBHOOK_BACKOFF_MS,
   WEBHOOK_QUEUE_MAX,
+  WEBHOOK_TEST_COOLDOWN_MS,
   WebhookNotifier,
   type WebhookSource,
 } from '../webhook-notifier.js';
@@ -471,7 +473,18 @@ describe('WEBHOOK_* config', () => {
   });
 
   it('is off by default', () => {
-    expect(loadConfig()).toMatchObject({ webhookUrl: '', webhookSecret: '' });
+    expect(loadConfig()).toMatchObject({
+      webhookUrl: '',
+      webhookFormat: 'auto',
+      webhookSecret: '',
+    });
+  });
+
+  it('accepts valid WEBHOOK_FORMAT values and refuses unknown ones', () => {
+    process.env.WEBHOOK_FORMAT = 'discord';
+    expect(loadConfig()).toMatchObject({ webhookFormat: 'discord' });
+    process.env.WEBHOOK_FORMAT = 'bogus';
+    expect(() => loadConfig()).toThrow(/Invalid WEBHOOK_FORMAT/);
   });
 
   it('accepts http and https, private addresses included', () => {
@@ -541,6 +554,7 @@ describe('GET /api/config/webhook', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       enabled: true,
+      format: 'json',
       signed: true,
       lastDelivery: { at: NOW_ISO, ok: false, status: 400 },
     });
@@ -548,6 +562,148 @@ describe('GET /api/config/webhook', () => {
 
   it('answers disabled when no webhook is configured', async () => {
     const res = await fetch(disabledUrl);
-    expect(await res.json()).toEqual({ enabled: false, signed: false, lastDelivery: null });
+    expect(await res.json()).toEqual({
+      enabled: false,
+      format: null,
+      signed: false,
+      lastDelivery: null,
+    });
+  });
+});
+
+describe('Discord auto-format and sendTest()', () => {
+  const DISCORD_URL = `https://discord.com/api/webhooks/1234567890/${URL_TOKEN}`;
+
+  it('auto-detects Discord URLs, sends an embed, and signs the formatted body', async () => {
+    const fetchFn = answering(204);
+    const notifier = new WebhookNotifier({
+      url: DISCORD_URL,
+      secret: SECRET,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      nowFn: () => NOW,
+    });
+    expect(notifier.getStatus().format).toBe('discord');
+    notifier.notify({ type: 'print_failed', filename: '@everyone.gcode', reason: 'Stopped' });
+    const last = await delivered(notifier);
+    expect(last).toEqual({ at: NOW_ISO, ok: true, status: 204 });
+
+    const [, init] = fetchFn.mock.calls[0];
+    const body = String(init?.body);
+    const parsed = JSON.parse(body);
+    expect(parsed.allowed_mentions).toEqual({ parse: [] });
+    expect(parsed.embeds[0].title).toBe('Print failed');
+    const headers = init?.headers as Record<string, string>;
+    expect(headers[SIGNATURE_HEADER]).toBe(signWebhookBody(body, SECRET));
+  });
+
+  it('sendTest delivers once, updates lastDelivery, and enforces cooldown', async () => {
+    let now = NOW;
+    const fetchFn = answering(204);
+    const notifier = new WebhookNotifier({
+      url: DISCORD_URL,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      nowFn: () => now,
+    });
+    const first = await notifier.sendTest();
+    expect(first).toEqual({ ok: true, status: 204 });
+    expect(notifier.getStatus().lastDelivery).toEqual({ at: NOW_ISO, ok: true, status: 204 });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const sent = JSON.parse(String(fetchFn.mock.calls[0][1]?.body));
+    expect(sent.embeds[0].title).toBe('Test notification');
+
+    // Within cooldown -> rate-limited without making another outbound request.
+    now += WEBHOOK_TEST_COOLDOWN_MS - 1;
+    const second = await notifier.sendTest();
+    expect(second).toEqual({ ok: false, status: null, rateLimited: true });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    // After cooldown -> allowed again.
+    now += 1;
+    const third = await notifier.sendTest();
+    expect(third).toEqual({ ok: true, status: 204 });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('sendTest logs safely on failure without leaking URL or secret', async () => {
+    const fetchFn = answering(401);
+    const notifier = new WebhookNotifier({
+      url: DISCORD_URL,
+      secret: SECRET,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      nowFn: () => NOW,
+    });
+    const res = await notifier.sendTest();
+    expect(res).toEqual({ ok: false, status: 401 });
+    expect(logLines).toHaveLength(1);
+    for (const secret of [URL_TOKEN, 'discord.com', SECRET]) {
+      expect(logLines[0]).not.toContain(secret);
+    }
+  });
+});
+
+describe('POST /api/config/webhook/test', () => {
+  const servers: Server[] = [];
+  const KEY = 'a'.repeat(32);
+
+  async function serve(webhook: WebhookNotifier | null, serviceApiKey = ''): Promise<string> {
+    const cfg = {
+      printerIp: '192.0.2.10',
+      cameraEnabled: false,
+      corsPolicy: { kind: 'any' },
+      serviceApiKey,
+      webhookUrl: webhook ? WEBHOOK_URL : '',
+      webhookFormat: 'auto',
+      webhookSecret: '',
+    } as unknown as ServiceConfig;
+    const store = { status: null } as unknown as StateStore;
+    const server = createServer(
+      createRestRouter(store, cfg, null, null, null, null, null, null, webhook),
+    );
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/config/webhook/test`;
+  }
+
+  afterAll(async () => {
+    for (const s of servers) await new Promise<void>((resolve) => s.close(() => resolve()));
+  });
+
+  it('returns 400 when webhook is not configured', async () => {
+    const url = await serve(null);
+    const res = await fetch(url, { method: 'POST' });
+    expect(res.status).toBe(400);
+  });
+
+  it('requires SERVICE_API_KEY when set, delivers on valid key, and rate-limits repeat sends', async () => {
+    let now = NOW;
+    const notifier = new WebhookNotifier({
+      url: WEBHOOK_URL,
+      fetchFn: answering(204) as unknown as typeof fetch,
+      nowFn: () => now,
+    });
+    const url = await serve(notifier, KEY);
+
+    const denied = await fetch(url, { method: 'POST' });
+    expect(denied.status).toBe(401);
+
+    const ok = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${KEY}` },
+    });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ ok: true, status: 204 });
+
+    const limited = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${KEY}` },
+    });
+    expect(limited.status).toBe(429);
+
+    now += WEBHOOK_TEST_COOLDOWN_MS;
+    const afterCooldown = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${KEY}` },
+    });
+    expect(afterCooldown.status).toBe(200);
   });
 });
