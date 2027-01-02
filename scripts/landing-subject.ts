@@ -53,8 +53,7 @@ export function parseConventionalSubject(subject: string): ConventionalSubject |
 }
 
 export type SubjectVerdict =
-  | { ok: true; parsed: ConventionalSubject }
-  | { ok: false; reason: string };
+  { ok: true; parsed: ConventionalSubject } | { ok: false; reason: string };
 
 export function checkSubject(subject: string, allowedTypes: readonly string[]): SubjectVerdict {
   const parsed = parseConventionalSubject(subject);

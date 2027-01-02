@@ -64,12 +64,16 @@ const MAX_FILENAME_LENGTH = 1024;
 export interface QueuePrinter {
   readonly status: { machine_status?: { status?: number; sub_status?: number } } | null;
   on(event: 'print_event', listener: (event: PrintEvent) => void): unknown;
-  on(event: 'response', listener: (method: number, data: Record<string, unknown>) => void): unknown;
+  on(
+    event: 'response',
+    listener: (method: number, data: Record<string, unknown>, ownClient: boolean) => void,
+  ): unknown;
 }
 
 /** What the queue sends through. `MqttBridge` satisfies it. */
 export interface QueueDispatcher {
-  sendCommand(method: number, params: Record<string, unknown>): void;
+  /** The request id the printer's reply will carry, or `null` when nothing was sent. */
+  sendCommand(method: number, params: Record<string, unknown>): number | null;
 }
 
 export type StartRefusal =
@@ -84,8 +88,7 @@ export type StartRefusal =
   | 'stale';
 
 export type StartResult =
-  | { ok: true; item: QueueItem }
-  | { ok: false; code: StartRefusal; message: string };
+  { ok: true; item: QueueItem } | { ok: false; code: StartRefusal; message: string };
 
 export type AddResult = { ok: true; item: QueueItem } | { ok: false; message: string };
 
@@ -214,6 +217,8 @@ export class PrintQueue extends EventEmitter {
   private active: QueueActive | null = null;
   private hold: QueueHold | null = null;
   private lastFinished: QueueFinished | null = null;
+  /** Id of the 1020 this queue sent for `active`. Not persisted: `load()` drops `active`. */
+  private startRequestId: number | null = null;
   private readonly now: () => number;
 
   constructor(
@@ -225,7 +230,7 @@ export class PrintQueue extends EventEmitter {
     super();
     this.now = options.now ?? Date.now;
     printer.on('print_event', (event) => this.onPrintEvent(event));
-    printer.on('response', (method, data) => this.onResponse(method, data));
+    printer.on('response', (method, data, ownClient) => this.onResponse(method, data, ownClient));
   }
 
   /**
@@ -399,7 +404,15 @@ export class PrintQueue extends EventEmitter {
     };
     const config = sanitiseStartConfig(request.config);
     if (config) params.config = config;
-    this.dispatcher.sendCommand(START_PRINT_METHOD, params);
+    const requestId = this.dispatcher.sendCommand(START_PRINT_METHOD, params);
+    if (requestId === null) {
+      return {
+        ok: false,
+        code: 'unknown',
+        message: 'The start was not sent to the printer — check the connection and try again',
+      };
+    }
+    this.startRequestId = requestId;
     log.info(`Start dispatched from queue: ${head.filename} (${head.source})`);
 
     this.items = this.items.slice(1);
@@ -443,9 +456,17 @@ export class PrintQueue extends EventEmitter {
     }
   }
 
-  /** The printer answering 1020 with an error for a job the queue dispatched. */
-  private onResponse(method: number, data: Record<string, unknown>): void {
+  /**
+   * The printer answering 1020 with an error for a job the queue dispatched.
+   *
+   * Only the reply to the queue's own request counts (ELEG-262). MCP, a browser, the
+   * compat APIs and other clients on the printer send 1020 too, and "busy" is the likely
+   * answer to theirs while ours is starting. Ids are per client, so the id alone is not
+   * enough: another client's reply can carry the same number.
+   */
+  private onResponse(method: number, data: Record<string, unknown>, ownClient: boolean): void {
     if (method !== START_PRINT_METHOD || !this.active || this.active.started) return;
+    if (!ownClient || data.id !== this.startRequestId) return;
     const code = responseErrorCode(data);
     if (code === null) return;
     const { item } = this.active;

@@ -20,7 +20,9 @@
  *   inherits the environment's: the REST API that creates presets is unauthenticated
  *   whenever `SERVICE_API_KEY` is unset (ELEG-139), and
  *   inheriting would let anyone who can reach it add a preset pointing at an address they
- *   control and receive the real access code on the next switch.
+ *   control and receive the real access code on the next switch. The one exception is
+ *   `PRINTER_AUTO_LOCATE` (off by default), which trusts a discovery reply: see
+ *   `printer-locator.ts`.
  *
  * - **Passwords are write-only.** Stored in the presets file (the same trust level as
  *   `.env`, written 0600), never returned by any response — a preset reports
@@ -75,7 +77,10 @@ interface PresetsFile {
 export interface ResolvedPreset {
   id: string;
   name: string;
+  /** Where it answers now. */
   ip: string;
+  /** The configured address: names the printer in caches and saved state, even after a move. */
+  configuredIp: string;
   password: string;
   sn: string;
   isDefault: boolean;
@@ -114,6 +119,8 @@ export class PresetError extends Error {
 export class ConnectionPresets {
   private saved: StoredPreset[] = [];
   private activeId = ENV_PRESET_ID;
+  /** Addresses found by discovery since the start, by preset id. See `rememberIp`. */
+  private moved = new Map<string, string>();
 
   constructor(
     private env: EnvPrinter,
@@ -187,7 +194,8 @@ export class ConnectionPresets {
       return {
         id: ENV_PRESET_ID,
         name: 'Default (PRINTER_IP)',
-        ip: this.env.ip,
+        ip: this.moved.get(id) ?? this.env.ip,
+        configuredIp: this.env.ip,
         password: this.env.password,
         sn: this.env.sn,
         isDefault: true,
@@ -198,7 +206,8 @@ export class ConnectionPresets {
     return {
       id: p.id,
       name: p.name,
-      ip: p.ip,
+      ip: this.moved.get(id) ?? p.ip,
+      configuredIp: p.ip,
       // Never the env password — see the header.
       password: p.password ?? VENDOR_DEFAULT_PASSWORD,
       sn: p.sn ?? '',
@@ -217,7 +226,10 @@ export class ConnectionPresets {
 
   /** The camera URL for a preset: `CAMERA_URL` belongs to the env printer only. */
   cameraUrlFor(preset: ResolvedPreset): string {
-    return preset.isDefault ? this.env.cameraUrl : `http://${preset.ip}:8080`;
+    if (!preset.isDefault) return `http://${preset.ip}:8080`;
+    // Only a camera on the printer itself moves with it; a separate one stays put.
+    const host = new RegExp(`([/@])${preset.configuredIp.replaceAll('.', '\\.')}(?=[:/?]|$)`);
+    return this.env.cameraUrl.replace(host, `$1${preset.ip}`);
   }
 
   list(): PublicPreset[] {
@@ -253,7 +265,12 @@ export class ConnectionPresets {
       }
       password = input.password;
     }
-    if (ip === this.env.ip || this.saved.some((p) => p.ip === ip)) {
+    // A moved printer still owns its configured address: its caches are filed under it.
+    if (
+      ip === this.env.ip ||
+      this.saved.some((p) => p.ip === ip) ||
+      [...this.moved.values()].includes(ip)
+    ) {
       throw new PresetError(409, `a preset for ${ip} already exists`);
     }
     if (this.saved.length >= MAX_PRESETS) {
@@ -287,6 +304,7 @@ export class ConnectionPresets {
     const [removed] = this.saved.splice(idx, 1);
     try {
       this.save();
+      this.moved.delete(id);
     } catch (err) {
       this.saved.splice(idx, 0, removed);
       throw err;
@@ -304,6 +322,14 @@ export class ConnectionPresets {
       this.activeId = previous;
       throw err;
     }
+  }
+
+  /**
+   * The same printer now answers at `ip`. Kept in memory for every preset: the address came
+   * from an unauthenticated discovery reply, so it must not outlive the process.
+   */
+  rememberIp(id: string, ip: string): void {
+    if (isValidIPv4(ip) && this.resolve(id)) this.moved.set(id, ip);
   }
 
   /** Remember an SN learned for a preset, so its next connect registers immediately. */

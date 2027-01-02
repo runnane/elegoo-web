@@ -25,18 +25,21 @@ import { basename, join, resolve, extname } from 'path';
 import { PassThrough } from 'stream';
 import sharp from 'sharp';
 import type { StateStore } from './state-store.js';
-import type { ServiceConfig } from './config.js';
+import { printerKey, type ServiceConfig } from './config.js';
 import type { AIMonitor, AILabelConfig } from './ai-monitor.js';
 import type { PrintReportCollector } from './print-report-collector.js';
 import type { MqttBridge } from './mqtt-bridge.js';
+import { connectionInfo } from './connection-info.js';
 import type { PrintQueue } from './print-queue.js';
 import { handlePrintQueueRequest } from './print-queue-routes.js';
 import { generateReportPDF } from './print-report-pdf.js';
 import { getBuildInfo } from './build-info.js';
 import { disabledUpdateStatus, type UpdateChecker } from './update-check.js';
+import { DISABLED_WEBHOOK_STATUS, type WebhookNotifier } from './webhook-notifier.js';
 import { applyCors, corsHeaders } from './cors.js';
 import { guardHttp } from './write-auth.js';
 import { multipartBoundary } from './http-text.js';
+import { uploadChunk } from './printer-upload.js';
 import { captureLogDir, gcodeCacheDir } from './data-paths.js';
 import {
   LOCAL_STORAGE,
@@ -117,7 +120,7 @@ export const GCODE_CACHE_MAX = 10; // keep at most N cached files
 // Keyed by printer identity as well as file name (ELEG-105) — two presets
 // routinely hold a same-named file (a slicer's default export name) with
 // different contents, and the cache dir is shared process-wide. `printerKey`
-// is `config.printerIp`, which already follows the active preset (ELEG-95).
+// (config.ts) follows the active preset (ELEG-95), but not a DHCP move.
 //
 // And by location (ELEG-206): `fileName` is the path on its storage (`models/a.gcode` in a
 // subfolder, see gcode-location.ts), so the directory is always part of the key. The local
@@ -146,13 +149,13 @@ export async function cacheGcodeBuffer(
 ): Promise<void> {
   try {
     await ensureCacheDir();
-    const key = gcodeCacheKey(config.printerIp, fileName, storage);
+    const key = gcodeCacheKey(printerKey(config), fileName, storage);
     const cachePath = join(gcodeCacheDir(), key);
     await writeFile(cachePath, data);
     // These bytes replace whatever the listing reports now; the next listing that
     // differs is this upload arriving, and is adopted (ELEG-207).
     await writeCachedSource(key, {
-      uploadedOver: listedStamp(config.printerIp, fileName, storage) ?? null,
+      uploadedOver: listedStamp(printerKey(config), fileName, storage) ?? null,
     });
     await evictOldCache();
     log.info(`Cached uploaded gcode: ${fileName} (${data.length} bytes)`);
@@ -173,11 +176,11 @@ async function getCachedGcode(
   storage: string = LOCAL_STORAGE,
 ): Promise<string | null> {
   try {
-    const key = gcodeCacheKey(config.printerIp, fileName, storage);
+    const key = gcodeCacheKey(printerKey(config), fileName, storage);
     const cached = join(gcodeCacheDir(), key);
     const s = await stat(cached);
     if (s.size === 0) return null;
-    if (!(await isCachedFresh(config.printerIp, fileName, key, storage))) {
+    if (!(await isCachedFresh(printerKey(config), fileName, key, storage))) {
       log.info(`Gcode cache: ${fileName} changed on the printer since it was cached, refetching`);
       return null;
     }
@@ -219,17 +222,17 @@ export async function resolveGcodeLocation(
   config: ServiceConfig,
 ): Promise<GcodeLocation> {
   const asked = gcodeLocation(fileName);
-  const started = startedLocation(config.printerIp, fileName);
+  const started = startedLocation(printerKey(config), fileName);
   if (started) return started;
   for (const storage of [LOCAL_STORAGE, USB_STORAGE]) {
-    if (isListed(config.printerIp, asked.path, storage)) return { storage, path: asked.path };
+    if (isListed(printerKey(config), asked.path, storage)) return { storage, path: asked.path };
   }
   if (!asked.path.includes('/')) {
-    const named = listedNamed(config.printerIp, asked.path);
+    const named = listedNamed(printerKey(config), asked.path);
     if (named.length === 1) return named[0];
   }
   const exists = (storage: string) =>
-    stat(join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, asked.path, storage))).then(
+    stat(join(gcodeCacheDir(), gcodeCacheKey(printerKey(config), asked.path, storage))).then(
       (s) => s.size > 0,
       () => false,
     );
@@ -254,7 +257,7 @@ export async function restampGcodeCache(
     oldestFirst.map(async (item, i) => {
       const loc = typeof item === 'string' ? gcodeLocation(item) : item;
       const t = now - (oldestFirst.length - 1 - i);
-      const p = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, loc.path, loc.storage));
+      const p = join(gcodeCacheDir(), gcodeCacheKey(printerKey(config), loc.path, loc.storage));
       await utimes(p, t, t).catch(() => {});
     }),
   );
@@ -392,7 +395,7 @@ export async function handleFileDownload(
   const dlPath = downloadPathFor(storage);
   log.info(`Download proxy: ${fileName} from ${dlPath}`);
   // The version being fetched, captured before the bytes start (ELEG-207).
-  const sourceStamp = listedStamp(config.printerIp, fileName, storage);
+  const sourceStamp = listedStamp(printerKey(config), fileName, storage);
 
   let failed = false;
   let discardPartial: (() => void) | null = null;
@@ -459,7 +462,7 @@ export async function handleFileDownload(
       // `.part` name and only renamed into place once the whole body arrived, so a
       // partial file can never be served from the cache.
       if (isGcode) {
-        const cacheKey = gcodeCacheKey(config.printerIp, fileName, storage);
+        const cacheKey = gcodeCacheKey(printerKey(config), fileName, storage);
         const cachePath = join(gcodeCacheDir(), cacheKey);
         const partPath = `${cachePath}.part`;
         const cacheStream = createWriteStream(partPath);
@@ -548,10 +551,10 @@ export async function precacheGcodeAsync(
     const dlPath = downloadPathFor(storage);
     log.info(`Precache: downloading ${fileName} from ${dlPath}`);
 
-    const cacheKey = gcodeCacheKey(config.printerIp, fileName, storage);
+    const cacheKey = gcodeCacheKey(printerKey(config), fileName, storage);
     const cachePath = join(gcodeCacheDir(), cacheKey);
     // The version being fetched, captured before the bytes start (ELEG-207).
-    const sourceStamp = listedStamp(config.printerIp, fileName, storage);
+    const sourceStamp = listedStamp(printerKey(config), fileName, storage);
 
     const size = await new Promise<number>((resolve, reject) => {
       const proxyReq = httpRequest(
@@ -1257,6 +1260,8 @@ export function createRestRouter(
    * the route answers "disabled". There is deliberately no fallback construction here.
    */
   updateChecker?: UpdateChecker | null,
+  /** `/api/config/webhook` (ELEG-252); `null` or omitted answers "disabled". */
+  webhook?: WebhookNotifier | null,
 ) {
   overlayStore = store;
   if (bridge) {
@@ -1359,6 +1364,9 @@ export function createRestRouter(
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
+          // The fields below are the last known values and stay as they were when the
+          // connection drops: `connection.live` is false from then on.
+          connection: connectionInfo(_bridge),
           attributes: store.attributes,
           status: store.status,
           canvas: store.canvas,
@@ -1486,6 +1494,14 @@ export function createRestRouter(
         });
         return;
       }
+    }
+
+    // Webhook state (ELEG-252) — read-only, and an open read, so never the URL or its host.
+    // There is no write: a URL set over the API would aim the service at any address.
+    if (url === '/api/config/webhook' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(webhook?.getStatus() ?? DISABLED_WEBHOOK_STATUS));
+      return;
     }
 
     // AI label config — GET (read) POST (update) DELETE (reset to defaults)
@@ -1933,52 +1949,28 @@ export function createRestRouter(
             const end = Math.min(offset + CHUNK_SIZE, totalBytes);
             const chunkData = fileData.subarray(offset, end);
 
-            const chunkResult = await uploadChunk(
-              config.printerIp,
+            const result = await uploadChunk({
+              printerIp: config.printerIp,
               uploadPath,
-              config.printerPassword,
+              password: config.printerPassword,
               fileName,
               md5,
-              chunkData,
-              offset,
-              end - 1,
-              totalBytes,
-            );
+              chunk: chunkData,
+              rangeStart: offset,
+              rangeEnd: end - 1,
+              totalSize: totalBytes,
+            });
 
-            if (chunkResult.error_code !== 0) {
-              // Retry once on offset mismatch
-              if (chunkResult.error_code === 9000) {
-                const retry = await uploadChunk(
-                  config.printerIp,
-                  uploadPath,
-                  config.printerPassword,
-                  fileName,
-                  md5,
-                  chunkData,
-                  offset,
-                  end - 1,
-                  totalBytes,
-                );
-                if (retry.error_code !== 0) {
-                  res.writeHead(502, { 'Content-Type': 'application/json' });
-                  res.end(
-                    JSON.stringify({
-                      error: `Upload failed at offset ${offset}`,
-                      error_code: retry.error_code,
-                    }),
-                  );
-                  return;
-                }
-              } else {
-                res.writeHead(502, { 'Content-Type': 'application/json' });
-                res.end(
-                  JSON.stringify({
-                    error: `Upload failed at offset ${offset}`,
-                    error_code: chunkResult.error_code,
-                  }),
-                );
-                return;
-              }
+            if (!result.ok) {
+              res.writeHead(502, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  error: `Upload failed at offset ${offset}`,
+                  error_code: result.errorCode,
+                  http_status: result.httpStatus,
+                }),
+              );
+              return;
             }
 
             offset = end;
@@ -2242,58 +2234,6 @@ function parseMultipart(
     start = body.indexOf(sep, start + sep.length);
   }
   return { fileName: null, fileData: null };
-}
-
-function uploadChunk(
-  printerIp: string,
-  uploadPath: string,
-  password: string,
-  fileName: string,
-  md5: string,
-  chunk: Buffer,
-  rangeStart: number,
-  rangeEnd: number,
-  totalSize: number,
-): Promise<{ error_code: number }> {
-  return new Promise((resolve, reject) => {
-    const req = httpRequest(
-      {
-        hostname: printerIp,
-        port: 80,
-        path: uploadPath,
-        method: 'PUT',
-        timeout: 30_000,
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': chunk.length,
-          'Content-Range': `bytes ${rangeStart}-${rangeEnd}/${totalSize}`,
-          'X-Token': password,
-          'X-File-Name': encodeURIComponent(fileName),
-          'X-File-MD5': md5,
-        },
-      },
-      (res) => {
-        let body = '';
-        res.on('data', (d: Buffer) => {
-          body += d.toString();
-        });
-        res.on('end', () => {
-          try {
-            resolve(JSON.parse(body) as { error_code: number });
-          } catch {
-            resolve({ error_code: -1 });
-          }
-        });
-      },
-    );
-    req.on('error', reject);
-    req.on('timeout', () => {
-      req.destroy();
-      reject(new Error('Upload chunk timeout'));
-    });
-    req.write(chunk);
-    req.end();
-  });
 }
 
 /**

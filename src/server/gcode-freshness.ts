@@ -103,7 +103,7 @@ export function judgeCached(
 const listings = new Map<string, Map<string, SourceStamp | undefined>>();
 
 /**
- * Record a listing of `dir` on `storage` of the printer `printerKey` (`config.printerIp`).
+ * Record a listing of `dir` on `storage` of the printer `printerKey` (from config.ts).
  * The defaults are the local root, the only listing recorded before ELEG-206.
  */
 export function recordListing(

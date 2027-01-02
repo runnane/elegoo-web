@@ -54,6 +54,113 @@ async function connectInMemory(
   return { client, close: () => Promise.all([client.close(), server.close()]) };
 }
 
+describe('cached reads while the printer is away', () => {
+  const store = {
+    status: { extruder: { temperature: 25, target: 0 }, heater_bed: {} },
+    canvas: { canvas_list: [] },
+  };
+
+  it('adds the warning after the payload, and only when disconnected', async () => {
+    for (const [isConnected, items] of [
+      [true, 1],
+      [false, 2],
+    ] as const) {
+      const { client, close } = await connectInMemory(store, { isConnected, lastMessageAt: null });
+      const res = await client.callTool({ name: 'temperatures', arguments: {} });
+      const content = res.content as { text: string }[];
+      expect(JSON.parse(content[0].text).nozzle.current).toBe(25);
+      expect(content).toHaveLength(items);
+      if (!isConnected) expect(content[1].text).toContain('STALE DATA');
+      const slots = await client.callTool({ name: 'canvas_info', arguments: {} });
+      expect(slots.content).toHaveLength(items);
+      await close();
+    }
+  });
+
+  // Pinned by name on purpose: a list derived from the server would drift with it.
+  const WARNED_TOOLS = [
+    'canvas_info',
+    'filament_usage',
+    'files',
+    'layers',
+    'print_progress',
+    'printer_overview',
+    'reports_list',
+    'status',
+    'system_info',
+    'temperatures',
+    'zones',
+  ];
+
+  it('puts the warning on exactly these tools', async () => {
+    const full = {
+      ...store,
+      attributes: null,
+      files: [],
+      zones: { current: 'unknown' },
+      layerTimes: [],
+      getEventLog: () => [],
+      getFilamentUsageArray: () => [],
+    };
+    const deps = {
+      config: { cameraEnabled: true },
+      getSnapshotFn: async () => Buffer.from('jpeg'),
+      printQueue: { snapshot: () => ({ items: [] }) },
+      reportCollector: {
+        getActiveSummary: () => null,
+        listReports: async () => [],
+        getReport: async () => ({ id: 'r1' }),
+      },
+    } as unknown as McpDeps;
+    const { client, close } = await connectInMemory(
+      full,
+      { isConnected: false, lastMessageAt: null },
+      deps,
+    );
+    const args: Record<string, Record<string, unknown>> = { report_get: { id: 'r1' } };
+    const warned: string[] = [];
+    const answeredWithout: string[] = [];
+    for (const { name } of (await client.listTools()).tools) {
+      const res = await client.callTool({ name, arguments: args[name] ?? {} });
+      const content = res.content as { text?: string }[];
+      if (content.some((c) => c.text?.startsWith('WARNING: STALE DATA'))) warned.push(name);
+      else if (!res.isError) answeredWithout.push(name);
+    }
+
+    expect(warned.sort()).toEqual(WARNED_TOOLS);
+    // These answered, so the missing warning is a choice and not a refused call.
+    expect(answeredWithout.sort()).toEqual([
+      'camera_snapshot',
+      'events',
+      'queue_status',
+      'report_get',
+    ]);
+    await close();
+  });
+
+  it('reports connected in printer://metrics from the connection, not from cached data', async () => {
+    const seen = {
+      ...store,
+      layerTimes: [],
+      zones: { current: 'unknown' },
+      getFilamentUsageArray: () => [],
+    };
+    for (const [isConnected, attributes] of [
+      [false, { sn: 'cached' }],
+      [true, null],
+    ] as const) {
+      const { client, close } = await connectInMemory(
+        { ...seen, attributes },
+        { isConnected, lastMessageAt: null },
+      );
+      const res = await client.readResource({ uri: 'printer://metrics' });
+      const [first] = res.contents as { text: string }[];
+      expect(JSON.parse(first.text).connected).toBe(isConnected);
+      await close();
+    }
+  });
+});
+
 describe('MqttBridge.requestCommand', () => {
   afterEach(() => {
     vi.useRealTimers();

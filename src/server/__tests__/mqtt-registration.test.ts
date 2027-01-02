@@ -62,6 +62,23 @@ function registeredBridge() {
   return { bridge, client, publish, requestId, connected, reply };
 }
 
+describe('MqttBridge.lastMessageAt', () => {
+  it('counts what the printer sends, not what clients send to it', () => {
+    const { bridge, client } = registeredBridge();
+    const body = Buffer.from('{}');
+    client.emit('message', `elegoo/${SN}/api_register`, body);
+    client.emit('message', `elegoo/${SN}/${FOREIGN}/api_request`, body);
+    expect(bridge.lastMessageAt).toBeNull();
+    client.emit('message', `elegoo/${SN}/api_status`, body);
+    expect(bridge.lastMessageAt).toBeGreaterThan(0);
+
+    const other = registeredBridge();
+    expect(other.bridge.lastMessageAt).toBeNull();
+    other.reply(FOREIGN, { error: 'ok' });
+    expect(other.bridge.lastMessageAt).toBeGreaterThan(0);
+  });
+});
+
 describe('MqttBridge registration replies (ELEG-189)', () => {
   it("ignores another client's successful registration", () => {
     const { bridge, connected, reply } = registeredBridge();

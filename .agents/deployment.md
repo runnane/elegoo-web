@@ -73,6 +73,19 @@ CI publishes `ghcr.io/runnane/elegoo-web:latest` on every merge to `main` (multi
 `linux/amd64` and `linux/arm64`), so `up -d --pull always` — or the two-step form above
 — picks up whatever most recently merged.
 
+**Every published image also carries `sha-<full 40-hex commit sha>`** (ELEG-251), so a
+deploy that was asked for one commit can pull that commit and not a newer `:latest`:
+
+```bash
+docker buildx imagetools inspect ghcr.io/runnane/elegoo-web:sha-$(git rev-parse origin/main)
+```
+
+Two limits. Images published before ELEG-251 have no such tag. And not every commit on
+`main` gets an image: the workflow's concurrency group keeps one run going and one waiting,
+so when merges land faster than a build takes, GitHub cancels the waiting run for the newer
+one. A missing tag is a pull error, never a different commit — pick a later commit, or run
+the workflow again.
+
 **Every published image is stamped.** `.release-it.json` used to carry docker hooks that
 pushed an unstamped, amd64-only image over `:latest` and `:x.y.z` at release time, racing
 CI for the same tags — the v1.0.0 migration pulled one of those and ran it for an hour.

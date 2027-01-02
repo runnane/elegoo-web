@@ -80,6 +80,20 @@ Read-only data exposed as MCP resources for context retrieval.
 
 ### Read-Only
 
+Tools that report the printer's state from the service's memory (such as `status`, `temperatures`, `canvas_info` and `files`) keep
+returning the last known values when the printer is unreachable. They then add a second text item starting with
+`WARNING: STALE DATA` that says how long ago the service last heard from the printer. `GET /api/status` has the same in
+`connection` (`live`, `lastMessageAt`, `ageSec`). `events`, `queue_status`, `report_get`,
+`camera_snapshot` and the `printer://` resources carry no warning;
+`connected` in `printer://metrics` is `false` while the printer is away.
+
+- The age is the time since last contact, not the age of the values. A printer that refuses the service's
+  registration (too many clients) still answers each attempt, so hours-old values can show an age of a few seconds.
+- A printer that vanishes without closing the connection still counts as connected until two heartbeats are missed,
+  up to about a minute. `ageSec` keeps growing meanwhile.
+- `files` is only as fresh as the last listing. The service does not list files when it connects, so the list can be
+  old, with no warning, while connected.
+
 Open — no key needed.
 
 | Tool | Parameters | Description |

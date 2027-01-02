@@ -152,13 +152,16 @@ recreated — about 200 MB and roughly 95 seconds here, and a good deal slower o
 | `CAMERA_ENABLED` | `true` | Enable camera MJPEG proxy |
 | `CAMERA_URL` | `http://<PRINTER_IP>:8080` | Override camera URL. Applies to the `PRINTER_IP` printer only; a saved connection preset uses `http://<its address>:8080` |
 | `SERVICE_API_KEY` | — (writes open) | Shared key that every `/api/*` **write** needs: uploads, the print queue, settings changes, debug commands and connection presets — and every `/ws` printer command that is not a proven read (the WebSocket stream itself stays open). Send it as `Authorization: Bearer <key>` or `X-Api-Key: <key>` (on `/ws`, as an `{"type":"auth","key":"…"}` frame or on the upgrade request); in the web UI, enter it under **Settings → API key**. At least 32 characters (`openssl rand -hex 32`), or the service refuses to start. Reads stay open — status, metrics, `/api/metrics/prometheus` and the camera — but a **wrong** key is refused on any request. Unset keeps writes open and logs a warning at startup; `/api/health` reports `writeAuth: "enabled"` or `"disabled"`. The `/mcp` control tools need it too, as a Bearer header on every request — see [MCP.md](MCP.md#authentication). OctoPrint writes need it too, on `/octoprint/*` and `:7125/api/*` (ELEG-143; refused with 403) — see [Slicers](#slicers-octoprint-host). Moonraker writes need it too, on `/moonraker/*` and on `:7125` HTTP and WebSockets (ELEG-142; refused with Moonraker's 401) — see [Moonraker clients](#moonraker-clients) for what that means for KlipperScreen, Mainsail and Fluidd. Every write surface is enforced once the key is set — see [`.agents/security.md`](.agents/security.md) |
-| `CONNECTION_PRESETS_API` | `false` | Allow adding, removing and switching saved printer connection presets from Settings (`/api/printers`). Off by default: with it on, anyone who can make a write can re-point the service at another address — set `SERVICE_API_KEY` too, so that takes the key. Listing presets always works. `PRINTER_IP` is always the built-in default preset, and `PRINTER_PASSWORD` is only ever sent to that printer |
+| `CONNECTION_PRESETS_API` | `false` | Allow adding, removing and switching saved printer connection presets from Settings (`/api/printers`). Off by default: with it on, anyone who can make a write can re-point the service at another address — set `SERVICE_API_KEY` too, so that takes the key. Listing presets always works. `PRINTER_IP` is always the built-in default preset, and `PRINTER_PASSWORD` is only ever sent to that printer (with `PRINTER_AUTO_LOCATE`, to the address that answers with its serial number) |
+| `PRINTER_AUTO_LOCATE` | `false` | When the printer is unreachable, look for its serial number on the last known `/24` and reconnect to its new address. Off by default because discovery replies are not authenticated and following one sends the printer's access code to the host that answered. The serial number is not a secret and is no password: the printer gives it to any discovery request, and `GET /api/printers` returns it without a key. The option needs a known serial (`PRINTER_SN`, or one learned on an earlier connection); without one it never searches, and logs nothing about it. Needs the service on the printer's own `/24`: broadcasts do not leave Docker's default bridge network, so a container needs host networking. The new address is kept in memory only, so after a restart the printer is looked up again. A DHCP reservation avoids the need for it |
 | `CORS_ALLOWED_ORIGINS` | — (same-origin) | Comma-separated origins allowed to make cross-origin requests to `/api/*`, `/mcp`, `/moonraker/*`, `/octoprint/*` and `:7125`. Unset means **no cross-origin access**. `*` restores the old allow-everything behaviour |
 | `TELEGRAM_BOT_TOKEN` | — | Telegram bot token (enables notifications) |
 | `TELEGRAM_CHAT_ID` | — | Telegram chat ID — where notifications are **sent** |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | `TELEGRAM_CHAT_ID` | Comma-separated numeric sender ids permitted to **issue** bot commands. Anyone else is ignored silently |
 | `TELEGRAM_CONNECTION_NOTIFICATIONS` | `true` | Set to `false` to stop only the "Printer connected" / "Printer disconnected" messages. Print notifications and bot commands are unaffected |
 | `PROGRESS_INTERVAL` | `25` | Notify every N% progress |
+| `WEBHOOK_URL` | — (off) | `http(s)` URL that gets a JSON `POST` for print events and AI alerts — see [Webhook](#webhook). Unset means nothing is sent. Anything else, or a URL with `user:password@` in it, fails boot. Never logged or shown: treat it as a secret |
+| `WEBHOOK_SECRET` | — (unsigned) | Signs each webhook request with HMAC-SHA256 in the `X-Elegoo-Web-Signature` header |
 | `DATA_DIR` | `./data` | Data directory for state, reports, logs |
 | `AI_ENABLED` | `false` | Enable AI print monitoring |
 | `AI_VLM_ENABLED` | `false` | Enable VLM analysis. Opt-in: `AI_ENABLED` alone does **not** turn this on |
@@ -195,6 +198,47 @@ All persistent data lives under `/app/data` inside the container:
 |------|----------|---------|
 | 8088 | HTTP/WS | Web UI, REST API, WebSocket, camera proxy, MCP |
 | 7125 | HTTP/WS | Moonraker compatibility API (for Mainsail/Fluidd/KlipperScreen) |
+
+### Webhook
+
+With `WEBHOOK_URL` set, the service sends a `POST` with a JSON body when one of these
+happens:
+
+```json
+{
+  "version": 1,
+  "event": "print_completed",
+  "timestamp": "2027-01-02T12:00:00.000Z",
+  "data": { "filename": "benchy.gcode", "durationSec": 3600 }
+}
+```
+
+| `event` | `data` |
+|---------|--------|
+| `print_started` | `filename` |
+| `print_completed` | `filename`, `durationSec` |
+| `print_failed` | `filename`, `reason` |
+| `first_layer_complete` | `filename`, `totalLayers`, `durationSec` |
+| `filament_runout` | — (empty object) |
+| `error` | `codes` (numbers), `names` (texts, in the same order) |
+| `ai_alert` | `status` (`warning` or `critical`), `issues` (`type` and `confidence` 0-1 each), `consecutiveWarnings` |
+| `ai_degraded` | `reason` (`camera_unavailable`, `camera_disabled` or `frame_fetch_error`), `since` (time or `null`) — the AI monitor gets no frames and is not watching |
+
+`version` changes only if an existing field does; new fields and events can be added under
+`1`. The body never holds the printer's serial number or address, a token or an image. Joining
+a print that was already running when the service started is not sent as `print_started`.
+
+Each request has 5 seconds to answer. A network error, a `429` or a `5xx` is tried up to
+three times in all; any other error status is final. A redirect is never followed: it counts
+as a network error, so use the receiver's final address. Events are
+sent one at a time, in order, and at most 50 wait, the oldest being dropped first. A retry
+sends the identical body, so a receiver can see the same event twice. **Settings → Webhook**
+shows how the last delivery went.
+
+With `WEBHOOK_SECRET` set, `X-Elegoo-Web-Signature` is `sha256=` followed by the hex
+HMAC-SHA256 of the raw request body. Compute the same over the bytes you received, before
+parsing them, and compare. The format is this service's own: a receiver that expects its own
+format, such as a Discord or Slack incoming webhook, needs something in between.
 
 ### Moonraker clients
 
@@ -308,6 +352,7 @@ src/
 │   ├── config.ts            # Environment-based configuration (.env)
 │   ├── logger.ts            # Winston structured logging with rotation
 │   ├── telegram.ts          # Telegram bot notifications
+│   ├── webhook-notifier.ts  # Opt-in webhook notifications
 │   ├── allowlist.ts         # Who may talk to the Telegram bot
 │   ├── ai-monitor.ts        # AI print monitoring (SigLIP + VLM + motion)
 │   ├── moonraker-compat.ts  # Moonraker API compatibility
@@ -360,7 +405,7 @@ Resin printers (Mars, Saturn) use a different protocol (SDCP over WebSocket) and
 ## Limitations
 
 - **Max 2 MQTT connections**: The printer limits concurrent MQTT clients. The service uses one slot.
-- **No UDP discovery**: Browsers can't send UDP — printer IP must be configured in `.env`.
+- **No UDP discovery in the browser**: Browsers can't send UDP — printer IP must be configured in `.env`. The service itself sends a discovery request only with `PRINTER_AUTO_LOCATE=true`, to find a printer whose address changed.
 - **Camera CORS**: The MJPEG stream on port 8080 is proxied through the service to avoid CORS issues.
 - **LAN-only**: Cloud mode is not supported.
 
@@ -399,7 +444,7 @@ Enable with `AI_ENABLED=true`. Three detection backends run in parallel:
 
 **Zone-aware filtering**: Analysis only runs when `sub_status === 2075` (Printing) AND `zones.current === 'print_area'`. Skipped during heating, filament changes, and when the toolhead is in the cutter/purge area.
 
-**Alert logic**: Each cycle, critical issues add +2 and warnings add +1 to a consecutive counter (OK decays by -1). When the counter reaches `AI_ALERT_THRESHOLD` (default 3), an alert fires and is sent to Telegram (if configured) with a camera snapshot. Alerts are rate-limited by `AI_ALERT_COOLDOWN` (default 300s).
+**Alert logic**: Each cycle, critical issues add +2 and warnings add +1 to a consecutive counter (OK decays by -1). When the counter reaches `AI_ALERT_THRESHOLD` (default 3), an alert fires and is sent to Telegram (if configured) with a camera snapshot, and to the webhook (if configured) without one. Alerts are rate-limited by `AI_ALERT_COOLDOWN` (default 300s).
 
 **Charts**: AI data is shown as 5 score groups: Print in Progress, Spaghetti/Failure, Empty Bed, Paused/Stopped, Other — plus a motion percentage line.
 

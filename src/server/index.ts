@@ -10,7 +10,7 @@
  */
 
 import { createServer } from 'http';
-import { loadConfig } from './config.js';
+import { loadConfig, printerKey } from './config.js';
 import { MqttBridge } from './mqtt-bridge.js';
 import { StateStore } from './state-store.js';
 import { WebSocketTransport } from './ws-transport.js';
@@ -39,6 +39,8 @@ import { MoonrakerServer } from './moonraker-server.js';
 import { TelegramIntegration } from './telegram.js';
 import { StatePersistence } from './state-persistence.js';
 import { AIMonitor, type AIAlert } from './ai-monitor.js';
+import { forwardAiNotifications } from './ai-notifications.js';
+import { createWebhookNotifier } from './webhook-notifier.js';
 import { PrintReportCollector } from './print-report-collector.js';
 import { getBuildInfo } from './build-info.js';
 import { applyCors, corsHeaders } from './cors.js';
@@ -53,6 +55,7 @@ import {
   type PresetsRouteDeps,
   type ResolvedPreset,
 } from './connection-presets.js';
+import { followPrinter } from './follow-printer.js';
 
 const config = loadConfig();
 initLogger(config.dataDir);
@@ -85,6 +88,7 @@ const envPrinterIp = config.printerIp;
 /** Everything that reads the printer's address from `config` follows the active preset. */
 function applyActivePrinter(p: ResolvedPreset): void {
   config.printerIp = p.ip;
+  config.printerCacheKey = p.configuredIp;
   config.printerPassword = p.password;
   config.cameraUrl = presets.cameraUrlFor(p);
 }
@@ -107,6 +111,10 @@ log.info(`Camera:  ${config.cameraEnabled ? config.cameraUrl : 'disabled'}`);
 log.info(`Data:    ${config.dataDir}`);
 if (config.telegramEnabled) {
   log.info(`Telegram: enabled (progress every ${config.progressInterval}%)`);
+}
+// Never the URL, not even its host: a webhook URL is often a secret in itself (ELEG-252).
+if (config.webhookUrl) {
+  log.info(`Webhook: enabled (${config.webhookSecret ? 'signed' : 'unsigned'})`);
 }
 if (config.aiEnabled) {
   log.info(
@@ -148,7 +156,7 @@ const precacher = new GcodePrecacher({
     return isGcodeCached(loc.path, config, loc.storage);
   },
   // The only feed of the cache's freshness check (ELEG-207): attributed listings alone.
-  onListing: (files, storage, dir) => recordListing(config.printerIp, files, storage, dir),
+  onListing: (files, storage, dir) => recordListing(printerKey(config), files, storage, dir),
   download: (ref) => {
     const loc = parseLocationRef(ref);
     return precacheGcodeAsync(loc.path, config, loc.storage, 'background');
@@ -162,7 +170,7 @@ store.on('raw', (entry: { direction: string; data: unknown }) => {
   if (entry.direction !== 'sent') return;
   precacher.onSent(entry.data);
   // Which storage a print was started from, for the preview (ELEG-206).
-  notePrintStartCommand(config.printerIp, entry.data);
+  notePrintStartCommand(printerKey(config), entry.data);
 });
 store.on('response', (method: number, data: unknown) => {
   void precacher.onResponse(method, data);
@@ -174,7 +182,7 @@ store.on('print_event', (event: { type: string; filename?: string }) => {
   // The print-start precache stays as a fallback, skipped when the printer is printing.
   // The status names the file but not its storage, so that is resolved (ELEG-206).
   if (event.type === 'print_started' && event.filename && event.filename !== 'unknown') {
-    notePrintStarted(config.printerIp, event.filename);
+    notePrintStarted(printerKey(config), event.filename);
     void resolveGcodeLocation(event.filename, config).then((loc) =>
       precacher.requestOnPrintStart(locationRef(loc)),
     );
@@ -183,7 +191,7 @@ store.on('print_event', (event: { type: string; filename?: string }) => {
 
 // --- State Persistence ---
 const persistence = new StatePersistence(store, config.dataDir, {
-  current: () => presets.active().ip,
+  current: () => presets.active().configuredIp,
   legacy: envPrinterIp,
 });
 
@@ -192,6 +200,9 @@ let telegram: TelegramIntegration | null = null;
 if (config.telegramEnabled) {
   telegram = new TelegramIntegration(store, bridge, config);
 }
+
+// --- Webhook (optional, ELEG-252) — null, with no listener, unless WEBHOOK_URL is set ---
+const webhook = createWebhookNotifier(store, config);
 
 // --- AI Monitor (optional, created early so REST API can reference it) ---
 let aiMonitor: AIMonitor | null = null;
@@ -219,6 +230,15 @@ const presetsDeps: PresetsRouteDeps = {
   },
 };
 
+// Follow the printer when DHCP moves it. Does nothing unless PRINTER_AUTO_LOCATE=true.
+const locator = followPrinter({
+  config,
+  presets,
+  bridge,
+  applyActivePrinter,
+  resetCamera: resetCameraForPrinterSwitch,
+});
+
 // The one update checker (ELEG-216). Zero outbound requests unless UPDATE_CHECK_ENABLED=true.
 const { comparedVersion, versionLabel } = resolveRunningVersion();
 const updateChecker = new UpdateChecker({
@@ -239,6 +259,7 @@ const restHandler = createRestRouter(
   (req, res) => handlePresetsRequest(req, res, presetsDeps),
   printQueue,
   updateChecker,
+  webhook,
 );
 const octoPrintHandler = createOctoPrintRouter(store, bridge, config);
 const moonrakerHandler = createMoonrakerRouter(store, bridge, config);
@@ -348,23 +369,10 @@ if (aiMonitor) {
 
   aiMonitor.on('alert', (alert: AIAlert) => {
     wsTransport.broadcast({ type: 'ai_alert', ...alert });
-    // Also send to Telegram
-    if (telegram) {
-      telegram.sendAIAlert(alert);
-    }
   });
 
-  // The monitor emits `degraded` once per episode (on the transition), and only runs
-  // during a print, so this is one notice per episode during a print (ELEG-168).
-  // A flapping camera starts a new episode each time it recovers, so the same alert
-  // cooldown as AI alerts also bounds this notice.
-  let lastDegradedNotice = 0;
-  aiMonitor.on('degraded', (health: { reason: string | null; since: number | null }) => {
-    const now = Date.now();
-    if (!telegram || now - lastDegradedNotice < config.aiAlertCooldownSec * 1000) return;
-    lastDegradedNotice = now;
-    void telegram.sendAIDegraded(health);
-  });
+  // Alerts and the degraded notice, to Telegram and the webhook.
+  forwardAiNotifications(aiMonitor, telegram, webhook, config.aiAlertCooldownSec * 1000);
 
   aiMonitor.on(
     'ai_chart_data',
@@ -412,10 +420,12 @@ async function start(): Promise<void> {
 function shutdown(): void {
   log.info('Shutting down...');
   aiMonitor?.stop();
+  locator.stop();
   persistence.stop();
   moonrakerServer.stop();
   wsTransport.close();
   telegram?.stop();
+  webhook?.stop();
   bridge.disconnect();
   httpServer.close();
   process.exit(0);

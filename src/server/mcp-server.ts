@@ -39,6 +39,7 @@ import {
 import { getLogger } from './logger.js';
 import { authorize, extractKey, guardHttp, UNAUTHORIZED_MESSAGE } from './write-auth.js';
 import { printBusyRefusal } from './print-guard.js';
+import { staleNotice } from './connection-info.js';
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
 
@@ -287,6 +288,24 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
   };
 
   /**
+   * `registerTool` for a tool that answers from the store. The store keeps its last values
+   * when the printer goes away, so while it is away the answer carries a warning. It comes
+   * after the payload, so a client that parses the first item as JSON still can.
+   */
+  const readTool: McpServer['registerTool'] = (name, config, cb) => {
+    const flagged = (async (...a: unknown[]) => {
+      const result = (await (cb as (...b: unknown[]) => unknown)(...a)) as {
+        content: { type: 'text'; text: string }[];
+        isError?: boolean;
+      };
+      const notice = staleNotice(bridge);
+      if (!notice || result.isError) return result;
+      return { ...result, content: [...result.content, { type: 'text' as const, text: notice }] };
+    }) as unknown as typeof cb;
+    return mcp.registerTool(name, config, flagged);
+  };
+
+  /**
    * Send an MCP-originated command and mark its request id internal so `WebSocketTransport`
    * keeps the printer's reply away from `/ws` browsers.
    */
@@ -358,7 +377,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
             mimeType: 'application/json',
             text: JSON.stringify(
               {
-                connected: !!store.attributes,
+                connected: bridge.isConnected,
                 status: STATUS_NAMES[ms?.status ?? -1] ?? 'Unknown',
                 temperatures: {
                   nozzle: s?.extruder?.temperature ?? null,
@@ -454,11 +473,11 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
 
   // ── Read-only tools (18) ───────────────────────────────────
 
-  mcp.registerTool('status', { description: 'Get printer status summary' }, async () =>
+  readTool('status', { description: 'Get printer status summary' }, async () =>
     txt(buildStatusText(store)),
   );
 
-  mcp.registerTool(
+  readTool(
     'printer_overview',
     {
       description:
@@ -467,21 +486,17 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     async () => json(buildOverview(store, bridge, deps)),
   );
 
-  mcp.registerTool(
-    'temperatures',
-    { description: 'Get nozzle, bed, chamber temperatures' },
-    async () => {
-      const s = store.status;
-      if (!s) return err('Printer not connected');
-      return json({
-        nozzle: { current: s.extruder?.temperature, target: s.extruder?.target },
-        bed: { current: s.heater_bed?.temperature, target: s.heater_bed?.target },
-        chamber: s.ztemperature_sensor?.temperature ?? null,
-      });
-    },
-  );
+  readTool('temperatures', { description: 'Get nozzle, bed, chamber temperatures' }, async () => {
+    const s = store.status;
+    if (!s) return err('Printer not connected');
+    return json({
+      nozzle: { current: s.extruder?.temperature, target: s.extruder?.target },
+      bed: { current: s.heater_bed?.temperature, target: s.heater_bed?.target },
+      chamber: s.ztemperature_sensor?.temperature ?? null,
+    });
+  });
 
-  mcp.registerTool('print_progress', { description: 'Get active print progress' }, async () => {
+  readTool('print_progress', { description: 'Get active print progress' }, async () => {
     const s = store.status;
     if (!s) return err('Not connected');
     const ms = s.machine_status;
@@ -514,7 +529,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     });
   });
 
-  mcp.registerTool('files', { description: 'List gcode files on printer' }, async () => {
+  readTool('files', { description: 'List gcode files on printer' }, async () => {
     if (!store.files.length) return txt('No files loaded yet');
     return txt(
       store.files.map((f) => `${f.filename} (${(f.size / 1024).toFixed(0)}KB)`).join('\n'),
@@ -602,19 +617,13 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     async (args) => json(store.getEventLog().slice(-(args.count ?? 20))),
   );
 
-  mcp.registerTool(
-    'system_info',
-    { description: 'Get firmware, hardware, network info' },
-    async () => {
-      return json({ attributes: store.attributes });
-    },
-  );
+  readTool('system_info', { description: 'Get firmware, hardware, network info' }, async () => {
+    return json({ attributes: store.attributes });
+  });
 
-  mcp.registerTool('zones', { description: 'Get toolhead zone state' }, async () =>
-    json(store.zones),
-  );
+  readTool('zones', { description: 'Get toolhead zone state' }, async () => json(store.zones));
 
-  mcp.registerTool(
+  readTool(
     'layers',
     {
       description: 'Get layer time history',
@@ -634,11 +643,11 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     },
   );
 
-  mcp.registerTool('filament_usage', { description: 'Get per-spool filament usage' }, async () =>
+  readTool('filament_usage', { description: 'Get per-spool filament usage' }, async () =>
     json(store.getFilamentUsageArray()),
   );
 
-  mcp.registerTool('canvas_info', { description: 'Get Canvas/AMS spool status' }, async () => {
+  readTool('canvas_info', { description: 'Get Canvas/AMS spool status' }, async () => {
     return store.canvas ? json(store.canvas) : txt('No Canvas data');
   });
 
@@ -682,7 +691,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     },
   );
 
-  mcp.registerTool(
+  readTool(
     'reports_list',
     {
       description: 'List saved print reports (newest first) plus the active print summary',

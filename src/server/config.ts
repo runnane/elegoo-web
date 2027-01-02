@@ -11,6 +11,8 @@ import {
 export interface ServiceConfig {
   // Printer
   printerIp: string;
+  /** Names the printer in caches. Unlike `printerIp`, it survives a DHCP move. See `printerKey`. */
+  printerCacheKey?: string;
   printerPassword: string;
   /**
    * Optional serial-number override. Normally discovered and then cached, but a
@@ -57,6 +59,14 @@ export interface ServiceConfig {
   // Data persistence
   dataDir: string;
 
+  /**
+   * Webhook notifications (ELEG-252); empty means off. Env only, never settable over the
+   * API. **Never log it, return it, or put it in an error**: webhook URLs carry tokens.
+   */
+  webhookUrl: string;
+  /** HMAC key for the webhook's signature header; empty means unsigned. Same rule. */
+  webhookSecret: string;
+
   // Moonraker compat server (optional)
   moonrakerPort: number;
 
@@ -67,6 +77,8 @@ export interface ServiceConfig {
    * the key (ELEG-139); this flag still applies on top of it.
    */
   connectionPresetsApi: boolean;
+  /** Follow the printer to a new DHCP address by its serial number. See `printer-locator.ts`. */
+  printerAutoLocate: boolean;
 
   // AI monitoring (optional)
   aiEnabled: boolean;
@@ -161,6 +173,30 @@ export function parseServiceApiKey(raw: string | undefined): string {
   return raw;
 }
 
+/**
+ * Validates `WEBHOOK_URL` (ELEG-252). Unset or empty is `''` — no webhook. A private
+ * address is allowed on purpose: a receiver on the same LAN is the likely case, and
+ * whoever sets the environment already controls the host.
+ *
+ * **The errors never quote the value**: a webhook URL is often a secret in itself.
+ */
+export function parseWebhookUrl(raw: string | undefined): string {
+  const value = (raw ?? '').trim();
+  if (!value) return '';
+  if (!URL.canParse(value)) {
+    throw new Error('Invalid WEBHOOK_URL (must be an absolute http:// or https:// URL)');
+  }
+  const url = new URL(value);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('Invalid WEBHOOK_URL (only http:// and https:// are supported)');
+  }
+  // fetch() refuses such a URL on every request, so fail here instead.
+  if (url.username || url.password) {
+    throw new Error('Invalid WEBHOOK_URL (user:password@ in the URL is not supported)');
+  }
+  return value;
+}
+
 export function loadConfig(): ServiceConfig {
   // No default. It used to fall back to a real address on the maintainer's own LAN,
   // which shipped in a public image (ELEG-73) — so a user who forgot to set this got a
@@ -249,9 +285,12 @@ export function loadConfig(): ServiceConfig {
     telegramChatId,
     telegramAllowedChatIds,
     progressInterval: parseInt(env('PROGRESS_INTERVAL', '25'), 10) || 25,
+    webhookUrl: parseWebhookUrl(process.env.WEBHOOK_URL),
+    webhookSecret: env('WEBHOOK_SECRET'),
     dataDir: env('DATA_DIR') || './data',
     moonrakerPort,
     connectionPresetsApi: env(CONNECTION_PRESETS_API_ENV) === 'true',
+    printerAutoLocate: env('PRINTER_AUTO_LOCATE') === 'true',
 
     // AI monitoring
     aiEnabled: env('AI_ENABLED') === 'true',
@@ -279,4 +318,9 @@ export function loadConfig(): ServiceConfig {
     updateCheckRepo,
     updateCheckIntervalHours,
   };
+}
+
+/** What cached files and listings are filed under: the printer, not its current address. */
+export function printerKey(config: Pick<ServiceConfig, 'printerIp' | 'printerCacheKey'>): string {
+  return config.printerCacheKey ?? config.printerIp;
 }
