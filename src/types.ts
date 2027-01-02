@@ -105,13 +105,7 @@ export interface ExternalDevice {
  *   store's `external_device` is a stale replay and is not trusted).
  */
 export type CameraState =
-  | 'disabled'
-  | 'streaming'
-  | 'unreachable'
-  | 'connecting'
-  | 'idle'
-  | 'absent'
-  | 'unknown';
+  'disabled' | 'streaming' | 'unreachable' | 'connecting' | 'idle' | 'absent' | 'unknown';
 
 /** The states the service-status panel counts as healthy. */
 export const CAMERA_OK_STATES: readonly CameraState[] = ['streaming', 'idle'];
