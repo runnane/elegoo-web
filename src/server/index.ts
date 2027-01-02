@@ -10,7 +10,7 @@
  */
 
 import { createServer } from 'http';
-import { loadConfig } from './config.js';
+import { loadConfig, printerKey } from './config.js';
 import { MqttBridge } from './mqtt-bridge.js';
 import { StateStore } from './state-store.js';
 import { WebSocketTransport } from './ws-transport.js';
@@ -53,6 +53,7 @@ import {
   type PresetsRouteDeps,
   type ResolvedPreset,
 } from './connection-presets.js';
+import { PrinterLocator } from './printer-locator.js';
 
 const config = loadConfig();
 initLogger(config.dataDir);
@@ -85,6 +86,7 @@ const envPrinterIp = config.printerIp;
 /** Everything that reads the printer's address from `config` follows the active preset. */
 function applyActivePrinter(p: ResolvedPreset): void {
   config.printerIp = p.ip;
+  config.printerCacheKey = p.configuredIp;
   config.printerPassword = p.password;
   config.cameraUrl = presets.cameraUrlFor(p);
 }
@@ -148,7 +150,7 @@ const precacher = new GcodePrecacher({
     return isGcodeCached(loc.path, config, loc.storage);
   },
   // The only feed of the cache's freshness check (ELEG-207): attributed listings alone.
-  onListing: (files, storage, dir) => recordListing(config.printerIp, files, storage, dir),
+  onListing: (files, storage, dir) => recordListing(printerKey(config), files, storage, dir),
   download: (ref) => {
     const loc = parseLocationRef(ref);
     return precacheGcodeAsync(loc.path, config, loc.storage, 'background');
@@ -162,7 +164,7 @@ store.on('raw', (entry: { direction: string; data: unknown }) => {
   if (entry.direction !== 'sent') return;
   precacher.onSent(entry.data);
   // Which storage a print was started from, for the preview (ELEG-206).
-  notePrintStartCommand(config.printerIp, entry.data);
+  notePrintStartCommand(printerKey(config), entry.data);
 });
 store.on('response', (method: number, data: unknown) => {
   void precacher.onResponse(method, data);
@@ -174,7 +176,7 @@ store.on('print_event', (event: { type: string; filename?: string }) => {
   // The print-start precache stays as a fallback, skipped when the printer is printing.
   // The status names the file but not its storage, so that is resolved (ELEG-206).
   if (event.type === 'print_started' && event.filename && event.filename !== 'unknown') {
-    notePrintStarted(config.printerIp, event.filename);
+    notePrintStarted(printerKey(config), event.filename);
     void resolveGcodeLocation(event.filename, config).then((loc) =>
       precacher.requestOnPrintStart(locationRef(loc)),
     );
@@ -183,7 +185,7 @@ store.on('print_event', (event: { type: string; filename?: string }) => {
 
 // --- State Persistence ---
 const persistence = new StatePersistence(store, config.dataDir, {
-  current: () => presets.active().ip,
+  current: () => presets.active().configuredIp,
   legacy: envPrinterIp,
 });
 
@@ -218,6 +220,24 @@ const presetsDeps: PresetsRouteDeps = {
     void persistence.saveNow();
   },
 };
+
+// Follow the printer when DHCP moves it. Same printer, so its state and queue are kept.
+const locator = new PrinterLocator({
+  bridge,
+  onMoved: (ip) => {
+    presets.rememberIp(presets.active().id, ip);
+    const p = presets.active();
+    applyActivePrinter(p);
+    bridge.retarget({
+      ip,
+      password: p.password,
+      sn: bridge.serialNumber,
+      onSnLearned: (sn) => presets.rememberSn(p.id, sn),
+    });
+    resetCameraForPrinterSwitch(config);
+  },
+});
+if (config.printerAutoLocate) locator.start();
 
 // The one update checker (ELEG-216). Zero outbound requests unless UPDATE_CHECK_ENABLED=true.
 const { comparedVersion, versionLabel } = resolveRunningVersion();
@@ -412,6 +432,7 @@ async function start(): Promise<void> {
 function shutdown(): void {
   log.info('Shutting down...');
   aiMonitor?.stop();
+  locator.stop();
   persistence.stop();
   moonrakerServer.stop();
   wsTransport.close();

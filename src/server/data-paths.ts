@@ -21,7 +21,7 @@
  * and `initDataPaths` is called on the line below `initLogger` so the two stay together.
  *
  * `config` *does* still reach `gcodeCacheKey`, `getCachedGcode` and `cacheGcodeBuffer` in
- * `rest-api.ts` (ELEG-105) — but only for `config.printerIp`, which is not process-wide:
+ * `rest-api.ts` (ELEG-105) — but only for `printerKey(config)`, which is not process-wide:
  * it follows the active connection preset (ELEG-95), so two printers with a same-named
  * gcode file must not collide in the shared cache dir this module hands out.
  */
