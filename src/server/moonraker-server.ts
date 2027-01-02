@@ -52,6 +52,7 @@ import { createOctoPrintRouter } from './octoprint-compat.js';
 import { getLogger } from './logger.js';
 import { cacheGcodeBuffer } from './rest-api.js';
 import { printerDownloadGate } from './printer-download-gate.js';
+import { uploadChunk } from './printer-upload.js';
 import { authorize, checkKey, extractKey } from './write-auth.js';
 import { multipartBoundary } from './http-text.js';
 import { printBusyRefusalAll } from './print-guard.js';
@@ -75,11 +76,12 @@ function jsonResult(res: ServerResponse, data: unknown, status = 200): void {
   res.end(body);
 }
 
-function jsonError(res: ServerResponse, message: string, code = 400): void {
+/** `httpStatus` is what the printer answered, when the error is about its reply (ELEG-250). */
+function jsonError(res: ServerResponse, message: string, code = 400, httpStatus?: number): void {
   res.writeHead(code, {
     'Content-Type': 'application/json',
   });
-  res.end(JSON.stringify({ error: { code, message } }));
+  res.end(JSON.stringify({ error: { code, message }, http_status: httpStatus }));
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -2376,30 +2378,25 @@ export class MoonrakerServer {
         while (offset < totalBytes) {
           const end = Math.min(offset + CHUNK_SIZE, totalBytes);
           const chunk = fileData.subarray(offset, end);
-          const result = await this.uploadChunk(fileName, md5, chunk, offset, end - 1, totalBytes);
-          if (result.error_code !== 0) {
-            // Retry once on offset mismatch
-            if (result.error_code === 9000) {
-              const retry = await this.uploadChunk(
-                fileName,
-                md5,
-                chunk,
-                offset,
-                end - 1,
-                totalBytes,
-              );
-              if (retry.error_code !== 0) {
-                jsonError(
-                  res,
-                  `Upload failed at offset ${offset} (error ${retry.error_code})`,
-                  502,
-                );
-                return;
-              }
-            } else {
-              jsonError(res, `Upload failed at offset ${offset} (error ${result.error_code})`, 502);
-              return;
-            }
+          const result = await uploadChunk({
+            printerIp: this.config.printerIp,
+            uploadPath: '/upload',
+            password: this.config.printerPassword,
+            fileName,
+            md5,
+            chunk,
+            rangeStart: offset,
+            rangeEnd: end - 1,
+            totalSize: totalBytes,
+          });
+          if (!result.ok) {
+            jsonError(
+              res,
+              `Upload failed at offset ${offset} (error ${result.errorCode})`,
+              502,
+              result.httpStatus,
+            );
+            return;
           }
           offset = end;
         }
@@ -2454,55 +2451,6 @@ export class MoonrakerServer {
         log.error(`Upload error: ${(err as Error).message}`);
         if (!res.headersSent) jsonError(res, 'Upload failed', 500);
       });
-  }
-
-  private uploadChunk(
-    fileName: string,
-    md5: string,
-    chunk: Buffer,
-    rangeStart: number,
-    rangeEnd: number,
-    totalSize: number,
-  ): Promise<{ error_code: number }> {
-    return new Promise((resolve, reject) => {
-      const req = httpRequest(
-        {
-          hostname: this.config.printerIp,
-          port: 80,
-          path: '/upload',
-          method: 'PUT',
-          timeout: 30_000,
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'Content-Length': chunk.length,
-            'Content-Range': `bytes ${rangeStart}-${rangeEnd}/${totalSize}`,
-            'X-Token': this.config.printerPassword,
-            'X-File-Name': encodeURIComponent(fileName),
-            'X-File-MD5': md5,
-          },
-        },
-        (proxyRes) => {
-          let body = '';
-          proxyRes.on('data', (d: Buffer) => {
-            body += d.toString();
-          });
-          proxyRes.on('end', () => {
-            try {
-              resolve(JSON.parse(body) as { error_code: number });
-            } catch {
-              resolve({ error_code: -1 });
-            }
-          });
-        },
-      );
-      req.on('error', reject);
-      req.on('timeout', () => {
-        req.destroy();
-        reject(new Error('Upload chunk timeout'));
-      });
-      req.write(chunk);
-      req.end();
-    });
   }
 }
 

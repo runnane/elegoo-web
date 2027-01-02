@@ -39,6 +39,7 @@ import { DISABLED_WEBHOOK_STATUS, type WebhookNotifier } from './webhook-notifie
 import { applyCors, corsHeaders } from './cors.js';
 import { guardHttp } from './write-auth.js';
 import { multipartBoundary } from './http-text.js';
+import { uploadChunk } from './printer-upload.js';
 import { captureLogDir, gcodeCacheDir } from './data-paths.js';
 import {
   LOCAL_STORAGE,
@@ -1948,52 +1949,28 @@ export function createRestRouter(
             const end = Math.min(offset + CHUNK_SIZE, totalBytes);
             const chunkData = fileData.subarray(offset, end);
 
-            const chunkResult = await uploadChunk(
-              config.printerIp,
+            const result = await uploadChunk({
+              printerIp: config.printerIp,
               uploadPath,
-              config.printerPassword,
+              password: config.printerPassword,
               fileName,
               md5,
-              chunkData,
-              offset,
-              end - 1,
-              totalBytes,
-            );
+              chunk: chunkData,
+              rangeStart: offset,
+              rangeEnd: end - 1,
+              totalSize: totalBytes,
+            });
 
-            if (chunkResult.error_code !== 0) {
-              // Retry once on offset mismatch
-              if (chunkResult.error_code === 9000) {
-                const retry = await uploadChunk(
-                  config.printerIp,
-                  uploadPath,
-                  config.printerPassword,
-                  fileName,
-                  md5,
-                  chunkData,
-                  offset,
-                  end - 1,
-                  totalBytes,
-                );
-                if (retry.error_code !== 0) {
-                  res.writeHead(502, { 'Content-Type': 'application/json' });
-                  res.end(
-                    JSON.stringify({
-                      error: `Upload failed at offset ${offset}`,
-                      error_code: retry.error_code,
-                    }),
-                  );
-                  return;
-                }
-              } else {
-                res.writeHead(502, { 'Content-Type': 'application/json' });
-                res.end(
-                  JSON.stringify({
-                    error: `Upload failed at offset ${offset}`,
-                    error_code: chunkResult.error_code,
-                  }),
-                );
-                return;
-              }
+            if (!result.ok) {
+              res.writeHead(502, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  error: `Upload failed at offset ${offset}`,
+                  error_code: result.errorCode,
+                  http_status: result.httpStatus,
+                }),
+              );
+              return;
             }
 
             offset = end;
@@ -2257,58 +2234,6 @@ function parseMultipart(
     start = body.indexOf(sep, start + sep.length);
   }
   return { fileName: null, fileData: null };
-}
-
-function uploadChunk(
-  printerIp: string,
-  uploadPath: string,
-  password: string,
-  fileName: string,
-  md5: string,
-  chunk: Buffer,
-  rangeStart: number,
-  rangeEnd: number,
-  totalSize: number,
-): Promise<{ error_code: number }> {
-  return new Promise((resolve, reject) => {
-    const req = httpRequest(
-      {
-        hostname: printerIp,
-        port: 80,
-        path: uploadPath,
-        method: 'PUT',
-        timeout: 30_000,
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': chunk.length,
-          'Content-Range': `bytes ${rangeStart}-${rangeEnd}/${totalSize}`,
-          'X-Token': password,
-          'X-File-Name': encodeURIComponent(fileName),
-          'X-File-MD5': md5,
-        },
-      },
-      (res) => {
-        let body = '';
-        res.on('data', (d: Buffer) => {
-          body += d.toString();
-        });
-        res.on('end', () => {
-          try {
-            resolve(JSON.parse(body) as { error_code: number });
-          } catch {
-            resolve({ error_code: -1 });
-          }
-        });
-      },
-    );
-    req.on('error', reject);
-    req.on('timeout', () => {
-      req.destroy();
-      reject(new Error('Upload chunk timeout'));
-    });
-    req.write(chunk);
-    req.end();
-  });
 }
 
 /**
