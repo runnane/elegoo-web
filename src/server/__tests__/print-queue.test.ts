@@ -39,8 +39,12 @@ class StubPrinter extends EventEmitter {
 
 class StubBridge {
   calls: Array<{ method: number; params: Record<string, unknown> }> = [];
-  sendCommand(method: number, params: Record<string, unknown>): void {
+  connected = true;
+  lastId = 700;
+  sendCommand(method: number, params: Record<string, unknown>): number | null {
+    if (!this.connected) return null;
     this.calls.push({ method, params });
+    return ++this.lastId;
   }
   starts() {
     return this.calls.filter((c) => c.method === START_PRINT_METHOD);
@@ -53,6 +57,16 @@ let bridge: StubBridge;
 
 function makeQueue(): PrintQueue {
   return new PrintQueue(printer, bridge, printQueueFile());
+}
+
+/** The printer answering a 1020. `ownClient` is false for a reply on another client's topic. */
+function reply(id: number, errorCode: number, ownClient = true): void {
+  printer.emit(
+    'response',
+    1020,
+    { id, method: 1020, result: { error_code: errorCode } },
+    ownClient,
+  );
 }
 
 function addOrThrow(queue: PrintQueue, filename: string, source = 'local') {
@@ -399,7 +413,7 @@ describe('between jobs', () => {
     const a = addOrThrow(q, 'fixture-a.gcode');
     addOrThrow(q, 'fixture-b.gcode');
     q.startNext({ id: a.id, bedCleared: true });
-    printer.emit('response', 1020, { method: 1020, result: { error_code: 1003 } });
+    reply(bridge.lastId, 1003);
 
     const snap = q.snapshot();
     expect(snap.hold?.reason).toContain('refused');
@@ -411,9 +425,45 @@ describe('between jobs', () => {
     const q = makeQueue();
     const a = addOrThrow(q, 'fixture-a.gcode');
     q.startNext({ id: a.id, bedCleared: true });
-    printer.emit('response', 1020, { method: 1020, result: { error_code: 0 } });
+    reply(bridge.lastId, 0);
     expect(q.snapshot().hold).toBeNull();
     expect(q.snapshot().active?.item.id).toBe(a.id);
+  });
+
+  it('leaves a starting job alone when the error answers another of our own 1020s (ELEG-262)', () => {
+    const q = makeQueue();
+    const a = addOrThrow(q, 'fixture-a.gcode');
+    q.startNext({ id: a.id, bedCleared: true });
+    reply(bridge.lastId + 1, 1003);
+
+    expect(q.snapshot().hold).toBeNull();
+    expect(q.snapshot().items).toEqual([]);
+    expect(q.snapshot().active?.item.id).toBe(a.id);
+  });
+
+  it("leaves a starting job alone when another client's error carries the same id (ELEG-262)", () => {
+    const q = makeQueue();
+    const a = addOrThrow(q, 'fixture-a.gcode');
+    q.startNext({ id: a.id, bedCleared: true });
+    reply(bridge.lastId, 1003, false);
+
+    expect(q.snapshot().hold).toBeNull();
+    expect(q.snapshot().items).toEqual([]);
+    expect(q.snapshot().active?.item.id).toBe(a.id);
+  });
+
+  it('keeps the job waiting when the start could not be sent (ELEG-262)', () => {
+    const q = makeQueue();
+    const a = addOrThrow(q, 'fixture-a.gcode');
+    bridge.connected = false;
+    const result = q.startNext({ id: a.id, bedCleared: true });
+
+    expect(result).toMatchObject({ ok: false, code: 'unknown' });
+    expect(q.snapshot().active).toBeNull();
+    expect(q.snapshot().items.map((i) => i.id)).toEqual([a.id]);
+
+    bridge.connected = true;
+    expect(q.startNext({ id: a.id, bedCleared: true }).ok).toBe(true);
   });
 
   it('pays no attention to print events when the queue is empty', () => {
@@ -498,7 +548,7 @@ describe('printer switch (ELEG-107)', () => {
     q.startNext({ id: a.id, bedCleared: true });
     q.resetForPrinterSwitch();
 
-    printer.emit('response', 1020, { method: 1020, result: { error_code: 1003 } });
+    reply(bridge.lastId, 1003);
     expect(q.snapshot()).toEqual({ items: [], active: null, hold: null, lastFinished: null });
   });
 });

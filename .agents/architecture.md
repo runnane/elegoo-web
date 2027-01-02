@@ -68,8 +68,9 @@ the first match wins, and the static/SPA fallback is last.
   never left.
 - **A new agent-facing capability** → `mcp-server.ts` **and** `MCP.md` in the same
   commit (see [mcp.md](mcp.md)).
-- **A new notification** → `src/server/telegram.ts`, driven off a `state-store` event,
-  never off a poll of the printer.
+- **A new notification** → `src/server/telegram.ts` and, if it suits a machine reader,
+  `src/server/webhook-notifier.ts` (plus the README's payload table), both driven off the
+  same `state-store` event, never off a poll of the printer.
 
 ## State flow, and the two things that surprise people
 
@@ -139,6 +140,9 @@ browser's.
 above must tolerate them being `null`:
 
 - **Telegram** (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`)
+- **Webhook** (`WEBHOOK_URL`, optionally `WEBHOOK_SECRET`) — `webhook-notifier.ts`, an
+  outbound JSON `POST` per event (ELEG-252). `ai-notifications.ts` feeds the AI alerts to it
+  and to Telegram behind one shared cooldown.
 - **AI print monitoring** (`ai-monitor.ts`) — motion detection, a local SigLIP
   zero-shot classifier via `@huggingface/transformers`, and optionally a remote VLM
   (OpenAI-compatible or Ollama). Emits `analysis`, `alert` and `ai_chart_data`, which

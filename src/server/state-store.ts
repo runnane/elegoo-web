@@ -2,7 +2,7 @@
  * Shared state store — mirrors PrinterState from the frontend,
  * but lives server-side and feeds data to all consumers.
  *
- * Also detects print events for notifications (Telegram, future webhooks).
+ * Also detects print events for notifications (Telegram, the webhook).
  */
 
 import { EventEmitter } from 'events';

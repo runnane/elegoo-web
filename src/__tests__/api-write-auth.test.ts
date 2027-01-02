@@ -337,6 +337,7 @@ describe('reads', () => {
     '/api/queue',
     '/api/printers',
     '/api/config/telegram',
+    '/api/config/webhook',
     '/api/config/ai-labels',
     '/api/reports',
     '/api/stream',
