@@ -54,6 +54,30 @@ async function connectInMemory(
   return { client, close: () => Promise.all([client.close(), server.close()]) };
 }
 
+describe('cached reads while the printer is away', () => {
+  const store = {
+    status: { extruder: { temperature: 25, target: 0 }, heater_bed: {} },
+    canvas: { canvas_list: [] },
+  };
+
+  it('adds the warning after the payload, and only when disconnected', async () => {
+    for (const [isConnected, items] of [
+      [true, 1],
+      [false, 2],
+    ] as const) {
+      const { client, close } = await connectInMemory(store, { isConnected, lastMessageAt: null });
+      const res = await client.callTool({ name: 'temperatures', arguments: {} });
+      const content = res.content as { text: string }[];
+      expect(JSON.parse(content[0].text).nozzle.current).toBe(25);
+      expect(content).toHaveLength(items);
+      if (!isConnected) expect(content[1].text).toContain('STALE DATA');
+      const slots = await client.callTool({ name: 'canvas_info', arguments: {} });
+      expect(slots.content).toHaveLength(items);
+      await close();
+    }
+  });
+});
+
 describe('MqttBridge.requestCommand', () => {
   afterEach(() => {
     vi.useRealTimers();
