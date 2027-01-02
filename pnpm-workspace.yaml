@@ -27,7 +27,9 @@ overrides:
   # Its declared ranges already permit all of these; only the lockfile was stale.
   # Raised again in ELEG-137: hono <4.13.16 (five advisories), @hono/node-server
   # <2.1.6 (two), qs <=6.16.0 (one), body-parser <2.4.0 (one, high).
-  hono: '>=4.13.16'
+  # hono again in ELEG-254 for GHSA-fchq-xxfc-3c5m (low) on <4.13.26. Caret now, not >=:
+  # 5.0.0 exists, the sdk declares ^4.11.4, and the open floor let a resolution take it.
+  hono: '^4.13.26'
   '@hono/node-server': '>=2.1.6'
   qs: '>=6.16.1'
   body-parser: '>=2.4.0'
@@ -73,6 +75,16 @@ overrides:
   # get-uri's ftp path into basic-ftp 6.x (see the PR for ELEG-118). Raised to 6.2.4 for
   # GHSA-5pm8-86m8-9m6r on <=6.2.3 (ELEG-137), a patch within the same 6.x line.
   basic-ftp: '>=6.2.4'
+
+  # GHSA-rfgr-cjwv-66j6 (moderate, ReDoS in range parsing) on 7.0.0 to 7.8.5 (ELEG-254).
+  # RUNTIME via transformers → onnxruntime-node → global-agent, and dev via
+  # @release-it/conventional-changelog. Every parent declares ^7, so the range is theirs.
+  semver: '^7.8.6'
+
+  # GHSA-wp8c-jm64-5g84 (high, DoS) on 7.0.0 to 8.1.0 (ELEG-254). Dev only: the older copy
+  # came in through @types/jsdom (^8.0.0), beside jsdom's own 8.1.1. GitHub auto-dismisses
+  # the alert as dev-only, so only `pnpm audit` shows it.
+  parse5: '^8.1.1'
 
 # Which dependencies may run install scripts (ELEG-9). pnpm 11 REMOVED
 # `onlyBuiltDependencies`, which this file used to carry. It is ignored now, not

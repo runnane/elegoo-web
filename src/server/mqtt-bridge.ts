@@ -66,6 +66,7 @@ export class MqttBridge extends EventEmitter {
   private slowRegisterTimer: ReturnType<typeof setInterval> | null = null;
   private _connected = false;
   private _brokerConnected = false;
+  private _lastMessageAt: number | null = null;
   private _registerAttempts = 0;
   private _rejected = false;
   private heartbeatMissed = 0;
@@ -147,6 +148,10 @@ export class MqttBridge extends EventEmitter {
   }
   get ip(): string {
     return this.printerIp;
+  }
+  /** When the current printer last sent anything (epoch ms); `null` if it never has. */
+  get lastMessageAt(): number | null {
+    return this._lastMessageAt;
   }
 
   connect(): void {
@@ -232,6 +237,10 @@ export class MqttBridge extends EventEmitter {
       return;
     }
 
+    // `elegoo/#` also delivers what clients send, our own registrations included.
+    if (/\/(api_status|api_response|register_response)$/.test(topic)) {
+      this._lastMessageAt = Date.now();
+    }
     this.emit('raw', 'received', topic, data);
 
     // Only a response on our own client topic proves our session is alive.
@@ -653,6 +662,7 @@ export class MqttBridge extends EventEmitter {
     this.sawPrinterMessage = false;
     if (wasUp) this.emit('disconnected');
 
+    if (target.sn !== this.sn) this._lastMessageAt = null;
     this.printerIp = target.ip;
     this.password = target.password;
     this.sn = target.sn;
