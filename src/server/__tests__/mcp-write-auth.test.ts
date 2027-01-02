@@ -673,12 +673,48 @@ describe('MCP write payload fixes & schema bounds', () => {
       expect(startsSent()).toHaveLength(0);
     });
 
+    // What a CC2 without a CANVAS can report (GitHub #135).
+    it.each([
+      ['a disconnected CANVAS', 0, 1],
+      ['every slot empty', 1, 0],
+    ])(
+      'starts as before with %s, and says no slot was usable',
+      async (_name, connected, status) => {
+        const sid = await openSession(bearer(KEY));
+        const tray_list = [{ tray_id: 0, status, filament_type: 'PLA', filament_name: 'PLA' }];
+        const canvas_info = { canvas_list: [{ canvas_id: 0, connected, tray_list }] };
+        (store as { canvas: unknown }).canvas = canvas_info;
+        bridge.requestCommand.mockImplementation(async (m) =>
+          reply(m, {
+            2005: () => ({ ok: true, data: {}, result: { canvas_info } }),
+            // Nothing to compare the file with, so failing to read it must not matter.
+            1046: () => ({ ok: false, error: 'Timed out' }),
+          }),
+        );
+        const args = { filename: 'hood.gcode' };
+        for (const named of [{ slot: 1 }, { expect_material: 'PLA' }]) {
+          const r = await call(sid, 'start_print', { ...args, ...named }, bearer(KEY));
+          expect(r.msg.result.isError).toBe(true);
+        }
+        expect(startsSent()).toHaveLength(0);
+
+        const plain = await start(sid);
+        expect(plain.isError).toBeFalsy();
+        expect(plain.content[0].text).toContain('no CANVAS slot was usable');
+        expect(startsSent().map(([, params]) => params)).toEqual([
+          { filename: 'hood.gcode', storage_media: 'local' },
+        ]);
+      },
+    );
+
     it('refuses when the slots cannot be read at all, unless told to skip the check', async () => {
       const sid = await openSession(bearer(KEY));
       bridge.requestCommand.mockImplementation(async (m) =>
         reply(m, { 2005: () => ({ ok: false, error: 'Busy', errorCode: 1009 }) }),
       );
-      expect((await start(sid)).isError).toBe(true);
+      const unread = await start(sid);
+      expect(unread.isError).toBe(true);
+      expect(unread.content[0].text).toContain('skip_slot_check');
       expect(startsSent()).toHaveLength(0);
       const args = { filename: 'hood.gcode', skip_slot_check: true };
       const config = { slot_map: [{ t: 0, canvas_id: 0, tray_id: 1 }] };
@@ -689,6 +725,7 @@ describe('MCP write payload fixes & schema bounds', () => {
       expect(startsSent()).toHaveLength(0);
       const skipped = await call(sid, 'start_print', args, bearer(KEY));
       expect(skipped.msg.result.isError).toBeFalsy();
+      expect(skipped.msg.result.content[0].text).toContain('no CANVAS slot could be read');
       expect(startsSent()).toHaveLength(1);
     });
 

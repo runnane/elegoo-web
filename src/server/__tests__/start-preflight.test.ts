@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CanvasInfo } from '../../types.js';
-import { fileMaterials, preflightStart } from '../start-preflight.js';
+import { fileMaterials, preflightStart, usableSlots } from '../start-preflight.js';
 
 const tray = (tray_id: number, status: number, type: string, color: string) => ({
   tray_id,
@@ -12,6 +12,27 @@ const tray = (tray_id: number, status: number, type: string, color: string) => (
   min_nozzle_temp: 190,
   max_nozzle_temp: 280,
 });
+/** The two shapes a CC2 without a usable CANVAS slot reports (GitHub #135). */
+const noUsableSlot: [string, () => CanvasInfo, RegExp][] = [
+  [
+    'a disconnected CANVAS',
+    () => {
+      const c = canvas();
+      c.canvas_list[0].connected = 0;
+      return c;
+    },
+    /not connected/,
+  ],
+  [
+    'every slot empty',
+    () => {
+      const c = canvas();
+      for (const t of c.canvas_list[0].tray_list) t.status = 0;
+      return c;
+    },
+    /every slot is empty/,
+  ],
+];
 const canvas = (over: Partial<CanvasInfo> = {}): CanvasInfo => ({
   active_canvas_id: 0,
   active_tray_id: 2,
@@ -117,6 +138,14 @@ describe('preflightStart', () => {
       ['PC', 'PC', 'PCTG', false, true],
       ['PETG-CF', 'PETG', 'PETG-GF', false, false],
       ['PETG', 'PLA', 'PLA', false, false],
+      ['PA6-CF', 'PA', 'PA6-CF', true, true],
+      ['PCTG', 'PC', 'PCTG', true, true],
+      ['ABS', '', 'ABS', true, true],
+      ['PAHT-CF', 'PA', 'PAHT-CF', true, true],
+      ['PA12', 'PA', 'PA12', true, true],
+      ['RAPID TPU 95A', 'TPU', 'RAPID TPU 95A', true, true],
+      ['RAPID PLA+', 'PLA', 'RAPID PLA+', true, true],
+      ['PETG-CF', 'PETG-CF', 'PETG-CF', true, true],
     ])('a %s file with a slot of type %s named "%s"', (name, type, slotName, picked, accepted) => {
       const loaded = canvas();
       loaded.canvas_list[0].tray_list = [
@@ -152,12 +181,44 @@ describe('preflightStart', () => {
       });
     });
 
-    it('points to skip_slot_check when every slot is empty', () => {
-      const none = canvas();
-      for (const t of none.canvas_list[0].tray_list) t.status = 0;
-      expect(preflightStart(none, { fileMaterials: file('PLA') })).toMatchObject({
+    // [slot type, slot name, which is also what the file says]
+    it.each([
+      ['PLA', 'ABS'],
+      ['PP', 'PPS'],
+      ['PP', 'PPS-CF'],
+      ['PP', 'PPA-CF'],
+      ['PET', 'PETG'],
+      ['PETG-CF', 'PETG'],
+    ])('does not pick a slot of type %s named "%s" by itself', (type, name) => {
+      const loaded = canvas();
+      loaded.canvas_list[0].tray_list = [{ ...tray(0, 1, type, '#000000'), filament_name: name }];
+      const fileMaterials = file(name);
+      expect(preflightStart(loaded, { fileMaterials }).ok).toBe(false);
+      expect(preflightStart(loaded, { slot: 1, fileMaterials })).toMatchObject({
+        ok: true,
+        summary: expect.stringMatching(/name and type disagree/),
+      });
+    });
+
+    it('does not pick a slot whose name contradicts its type, but takes it when named', () => {
+      const loaded = canvas();
+      loaded.canvas_list[0].tray_list = [
+        { ...tray(0, 1, 'PLA', '#111111'), filament_name: 'ABS' },
+        tray(1, 1, 'PETG', '#222222'),
+      ];
+      const fileMaterials = file('ABS');
+      expect(preflightStart(loaded, { fileMaterials })).toMatchObject({
         ok: false,
-        error: expect.stringMatching(/skip_slot_check/),
+        error: expect.stringMatching(/No slot holds ABS.*slot 1: ABS \(type PLA\)/),
+      });
+      const summary = 'T0 from slot 1 (ABS (type PLA) #111111, its name and type disagree)';
+      for (const req of [{ fileMaterials }, { expectMaterial: 'ABS' }]) {
+        expect(preflightStart(loaded, { slot: 1, ...req })).toMatchObject({ ok: true, summary });
+      }
+      // One that agrees with itself is still the only match.
+      loaded.canvas_list[0].tray_list[1] = tray(1, 1, 'ABS', '#222222');
+      expect(preflightStart(loaded, { fileMaterials })).toMatchObject({
+        slotMap: [{ t: 0, canvas_id: 0, tray_id: 1 }],
       });
     });
 
@@ -222,14 +283,48 @@ describe('preflightStart', () => {
     expect(preflightStart(canvas(), { skipCheck: true })).toMatchObject({ ok: true });
   });
 
-  it('refuses when a known CANVAS has dropped off, unless told to use the external spool', () => {
-    const off = canvas();
-    off.canvas_list[0].connected = 0;
-    expect(preflightStart(off, {})).toMatchObject({ ok: false });
-    expect(preflightStart(off, { slot: 3, skipCheck: true }).ok).toBe(false);
-    const slotMap = [{ t: 0, canvas_id: 0, tray_id: 2 }];
-    expect(preflightStart(off, { slotMap, skipCheck: true }).ok).toBe(false);
-    expect(preflightStart(off, { skipCheck: true })).toMatchObject({ ok: true });
+  describe.each(noUsableSlot)('with %s', (_name, reported, why) => {
+    it.each([
+      ['plainly', {}],
+      [
+        'with a file of several filaments',
+        {
+          fileMaterials: new Map([
+            [0, 'PLA'],
+            [1, 'ABS'],
+          ]),
+        },
+      ],
+      ['with skipCheck', { skipCheck: true }],
+    ])('starts %s, without a slot map, and says no slot was usable', (_how, req) => {
+      const r = preflightStart(reported(), req);
+      expect(r).toEqual({ ok: true, summary: expect.stringMatching(why) });
+      expect(r).toMatchObject({ summary: expect.stringMatching(/^no CANVAS slot was usable/) });
+    });
+
+    it.each([
+      ['a named slot', { slot: 3 }],
+      ['a named slot with skipCheck', { slot: 3, skipCheck: true }],
+      ['a slot map', { slotMap: [{ t: 0, canvas_id: 0, tray_id: 2 }] }],
+      ['expect_material', { expectMaterial: 'ABS' }],
+    ])('refuses %s', (_what, req) => {
+      expect(preflightStart(reported(), req).ok).toBe(false);
+    });
+  });
+
+  it('counts only loaded slots on connected units as usable', () => {
+    const mixed = canvas();
+    const [unit] = mixed.canvas_list;
+    mixed.canvas_list = [
+      { ...unit, connected: 0 },
+      { ...unit, canvas_id: 1 },
+    ];
+    expect(usableSlots(mixed).map((s) => [s.canvas_id, s.tray.tray_id])).toEqual([
+      [1, 0],
+      [1, 2],
+      [1, 3],
+    ]);
+    expect(preflightStart(mixed, {}).ok).toBe(false);
   });
 
   it('without a CANVAS, starts plainly but will not vouch for a slot', () => {

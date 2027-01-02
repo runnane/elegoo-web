@@ -2,9 +2,10 @@
  * Decides which CANVAS tray a print will pull from, before it starts.
  *
  * Without a `slot_map` the printer picks a tray by itself, usually the last one used, and
- * can feed the wrong material at the wrong temperature. So with a CANVAS attached, a start
+ * can feed the wrong material at the wrong temperature. So with filament in a CANVAS, a start
  * has to end up on a named slot that holds the right material: the one the caller asked for,
- * or the only one loaded with what the file was sliced for.
+ * or the only one loaded with what the file was sliced for. With no usable slot there is
+ * nothing to choose, and a start that names none goes ahead.
  */
 
 import type { CanvasInfo, CanvasTray } from '../types.js';
@@ -28,8 +29,7 @@ export interface PreflightRequest {
 }
 
 export type PreflightResult =
-  | { ok: true; slotMap?: SlotMapEntry[]; summary: string }
-  | { ok: false; error: string };
+  { ok: true; slotMap?: SlotMapEntry[]; summary: string } | { ok: false; error: string };
 
 /**
  * Read the per-tool materials from a file detail reply (method 1046, `color_map`). A tool
@@ -46,18 +46,44 @@ export function fileMaterials(detail: Record<string, unknown>): Map<number, stri
   return found;
 }
 
+/**
+ * The loaded slots on connected units. A printer without a CANVAS can still report a
+ * `canvas_list`, with its unit disconnected or every slot empty (GitHub #135), so this and
+ * not the list's length says whether there is a slot to choose. The print dialog has the
+ * same rule in `needsTrayMapping` (src/ui/tray-mapping.ts).
+ */
+export function usableSlots(canvas: CanvasInfo | null): { canvas_id: number; tray: CanvasTray }[] {
+  return (canvas?.canvas_list ?? [])
+    .filter((u) => u.connected)
+    .flatMap((u) =>
+      u.tray_list.filter((t) => t.status !== 0).map((t) => ({ canvas_id: u.canvas_id, tray: t })),
+    );
+}
+
 const normalise = (material: string | undefined) => material?.trim().toUpperCase() || undefined;
+
+/** Names that run straight on from the slot type Elegoo gives them (src/ui/filament-editor.ts). */
+const TYPE_OF: Record<string, string> = { PAHT: 'PA', PCTG: 'PC' };
+
+/** Whether a slot's name and type can be one material: `PA6-CF` is PA, but `PPS` is not PP. */
+function agrees(name: string, type: string): boolean {
+  if (name.startsWith(type) && !/^[A-Z]/.test(name.slice(type.length))) return true;
+  const words = name.split(/[\s+_-]+/);
+  return words.some((w) => TYPE_OF[w] === type || w.replace(/\d.*$/, '') === type);
+}
 
 /**
  * Whether a slot holds `material`. A slot has a family in `filament_type` (`PETG`) and the
  * product in `filament_name` (`PETG-CF`, `RAPID PETG`), and a slicer may write either.
- * `family` means the types agree but the name is another material or a fibre-filled one:
- * good enough for a slot the caller chose, not for choosing one.
+ * `family` means the types agree but the name is another material or a fibre-filled one, and
+ * `conflict` that the name agrees but the type is another material: good enough for a slot
+ * the caller chose, not for choosing one.
  */
-function holds(tray: CanvasTray, material: string): 'yes' | 'family' | 'no' {
+function holds(tray: CanvasTray, material: string): 'yes' | 'family' | 'conflict' | 'no' {
   const name = normalise(tray.filament_name);
-  if (name === material) return 'yes';
-  if (normalise(tray.filament_type) !== material) return 'no';
+  const type = normalise(tray.filament_type);
+  if (name === material) return !type || agrees(name, type) ? 'yes' : 'conflict';
+  if (type !== material) return 'no';
   if (!name) return 'yes';
   const words = name.split(/[\s+_-]+/);
   const filled = words.some((w) => /[CG]F\d*$|CARBON|GLASS|FIB(ER|RE)/.test(w));
@@ -84,12 +110,28 @@ export function describeSlots(canvas: CanvasInfo): string {
 
 export function preflightStart(canvas: CanvasInfo | null, req: PreflightRequest): PreflightResult {
   const units = canvas?.canvas_list.filter((u) => u.connected) ?? [];
+  const usable = usableSlots(canvas);
   const named = req.slot !== undefined || !!req.slotMap?.length;
-  if (canvas?.canvas_list.length && units.length === 0 && (named || !req.skipCheck)) {
+  if (usable.length === 0 && !named && !req.expectMaterial) {
+    // With skipCheck the slots may have failed to read, so this cannot say there are none.
+    if (!canvas && req.skipCheck) {
+      return { ok: true, summary: 'no CANVAS slot could be read, the printer chooses' };
+    }
+    const why = units.length
+      ? 'every slot is empty'
+      : canvas?.canvas_list.length
+        ? 'the CANVAS is not connected'
+        : 'none reported';
+    return {
+      ok: true,
+      summary: `no CANVAS slot was usable (${why}), the printer uses what is loaded`,
+    };
+  }
+  if (canvas?.canvas_list.length && units.length === 0) {
     return {
       ok: false,
       error:
-        'The CANVAS is not connected. Check its cable, or name no slot and pass skip_slot_check to print from the external spool.',
+        'The CANVAS is not connected, so a slot or material cannot be checked. If there is one, check its cable. Otherwise name neither, to print from the external spool.',
     };
   }
   if (!canvas || units.length === 0) {
@@ -99,9 +141,11 @@ export function preflightStart(canvas: CanvasInfo | null, req: PreflightRequest)
         error: 'No CANVAS slots were reported, so a slot or material cannot be checked.',
       };
     }
-    return req.slotMap?.length
-      ? { ok: true, slotMap: req.slotMap, summary: 'slot map not checked, no CANVAS reported' }
-      : { ok: true, summary: 'no slots reported, the printer uses what is loaded' };
+    return {
+      ok: true,
+      slotMap: req.slotMap,
+      summary: 'slot map not checked, no CANVAS reported',
+    };
   }
   if (req.skipCheck && req.expectMaterial) {
     return { ok: false, error: 'Pass either expect_material or skip_slot_check, not both.' };
@@ -125,6 +169,13 @@ export function preflightStart(canvas: CanvasInfo | null, req: PreflightRequest)
       ? [{ t: firstTool, canvas_id: units[0].canvas_id, tray_id: req.slot - 1 }]
       : req.slotMap;
   if (!slotMap?.length) {
+    if (usable.length === 0) {
+      return {
+        ok: false,
+        error:
+          'Every CANVAS slot is empty, so expect_material cannot be checked. Leave it out to print from filament loaded without the CANVAS.',
+      };
+    }
     if (req.skipCheck) {
       return { ok: true, summary: 'no slot given, the printer chooses' };
     }
@@ -132,17 +183,7 @@ export function preflightStart(canvas: CanvasInfo | null, req: PreflightRequest)
     if (!material || (req.fileMaterials?.size ?? 0) > 1) {
       return { ok: false, error: `Say which slot to print from (slot: 1-4). ${loaded}` };
     }
-    const filled = units.flatMap((u) =>
-      u.tray_list.filter((t) => t.status !== 0).map((t) => ({ canvas_id: u.canvas_id, tray: t })),
-    );
-    if (filled.length === 0) {
-      return {
-        ok: false,
-        error:
-          'Every CANVAS slot is empty. Pass skip_slot_check to print from filament loaded without it.',
-      };
-    }
-    const matches = filled
+    const matches = usable
       .filter(({ tray }) => holds(tray, material) === 'yes')
       .map(({ canvas_id, tray }) => ({ t: firstTool, canvas_id, tray_id: tray.tray_id }));
     if (matches.length !== 1) {
@@ -180,6 +221,7 @@ export function preflightStart(canvas: CanvasInfo | null, req: PreflightRequest)
     const note = {
       yes: '',
       family: `, the file says ${want}`,
+      conflict: ', its name and type disagree',
       unchecked: ', material not checked',
     };
     parts.push(`T${entry.t} from ${name} (${describeTray(tray)}${note[match]})`);

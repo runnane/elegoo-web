@@ -21,7 +21,12 @@ import type { ServiceConfig } from './config.js';
 import type { AIMonitor } from './ai-monitor.js';
 import type { PrintReportCollector } from './print-report-collector.js';
 import { type PrintQueue, sanitiseStartConfig } from './print-queue.js';
-import { fileMaterials, preflightStart, type SlotMapEntry } from './start-preflight.js';
+import {
+  fileMaterials,
+  preflightStart,
+  type SlotMapEntry,
+  usableSlots,
+} from './start-preflight.js';
 import { getBuildInfo } from './build-info.js';
 import { printerCameraReport } from './camera-health.js';
 import { getCameraHealth, getSnapshot } from './rest-api.js';
@@ -857,7 +862,7 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
     'start_print',
     {
       description:
-        'Start printing a file. With a CANVAS connected, the slots and the material the file was sliced for are read from the printer first. Omit slot to use the only slot holding that material; the start is refused if several or none do, or if the named slot is empty or holds something else. Reports whether the printer accepted the job.',
+        'Start printing a file. With a CANVAS connected, the slots and the material the file was sliced for are read from the printer first. Omit slot to use the only slot holding that material; the start is refused if several or none do, or if the named slot is empty or holds something else. If no slot is usable (no CANVAS connected, or all slots empty), a start that names no slot and no material prints from what is loaded, and the answer says so. Reports whether the printer accepted the job.',
       inputSchema: {
         filename: z.string().min(1).describe('Filename to print'),
         source: z.enum(['local', 'u-disk']).optional().describe('Storage (default local)'),
@@ -908,10 +913,13 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
         // A reply without slots only passes for a printer that has never reported a CANVAS.
         if (!canvas && (named || !args.skip_slot_check) && (!fresh.ok || store.canvas)) {
           const why = fresh.ok ? 'the reply had none' : fresh.error;
-          return err(`"start_print" refused: could not read the CANVAS slots (${why}).`);
+          return err(
+            `"start_print" refused: could not read the CANVAS slots (${why}). Try again, or pass skip_slot_check, without a slot, slot_map or expect_material, to let the printer choose.`,
+          );
         }
         const storage = args.source ?? 'local';
-        const detail = canvas?.canvas_list.some((u) => u.connected)
+        // Without a usable slot there is nothing to compare the file's materials with.
+        const detail = usableSlots(canvas).length
           ? await bridge.requestCommand(1046, { storage_media: storage, filename: args.filename })
           : null;
         if (detail && !detail.ok && !args.skip_slot_check) {
