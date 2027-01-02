@@ -107,6 +107,10 @@ Telegram or `/ws`; `PRINTER_PASSWORD` is never sent to a saved preset's address 
 carries its own access code, or the vendor default); and a switch is refused while the
 connected printer is printing.
 
+**`PRINTER_AUTO_LOCATE` is off by default because it trusts the network.** Discovery replies
+are not authenticated, so a host on the same `/24` that answers with the printer's serial
+number while the printer is unreachable is sent its access code.
+
 Three things make this sharper than a typical "no auth" note:
 
 1. **The consequences are physical.** A request can heat a nozzle, drive the toolhead,

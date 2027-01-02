@@ -80,6 +80,13 @@ Read-only data exposed as MCP resources for context retrieval.
 
 ### Read-Only
 
+Tools that report the printer's state from the service's memory (such as `status`, `temperatures`, `canvas_info` and `files`) keep
+returning the last known values when the printer is unreachable. They then add a second text item starting with
+`WARNING: STALE DATA` that says how old the values are. `GET /api/status` has the same in `connection`
+(`live`, `lastMessageAt`, `ageSec`). `events`, `queue_status`, `report_get`,
+`camera_snapshot` and the `printer://` resources carry no warning;
+`connected` in `printer://metrics` is `false` while the printer is away.
+
 Open — no key needed.
 
 | Tool | Parameters | Description |
