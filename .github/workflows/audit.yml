@@ -59,7 +59,9 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - run: pnpm install --frozen-lockfile
+      # No install scripts (ELEG-261): `pnpm audit` reads the lockfile, and onnxruntime-node's
+      # postinstall is a download that can time out.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: pnpm audit
         run: |
