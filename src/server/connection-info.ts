@@ -32,6 +32,8 @@ export function staleNotice(
   const { live, ageSec } = connectionInfo(bridge, now);
   if (live) return null;
   const age =
-    ageSec === null ? 'nothing received from it yet' : `last heard from it ${ageSec} s ago`;
+    ageSec === null
+      ? 'nothing received from it yet'
+      : `last heard from it ${ageSec} s ago; the values can be older`;
   return `WARNING: STALE DATA. The service is not connected to the printer (${age}). These are last known values, not the current state.`;
 }
