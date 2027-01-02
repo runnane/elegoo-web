@@ -160,6 +160,8 @@ recreated — about 200 MB and roughly 95 seconds here, and a good deal slower o
 | `TELEGRAM_ALLOWED_CHAT_IDS` | `TELEGRAM_CHAT_ID` | Comma-separated numeric sender ids permitted to **issue** bot commands. Anyone else is ignored silently |
 | `TELEGRAM_CONNECTION_NOTIFICATIONS` | `true` | Set to `false` to stop only the "Printer connected" / "Printer disconnected" messages. Print notifications and bot commands are unaffected |
 | `PROGRESS_INTERVAL` | `25` | Notify every N% progress |
+| `WEBHOOK_URL` | — (off) | `http(s)` URL that gets a JSON `POST` for print events and AI alerts — see [Webhook](#webhook). Unset means nothing is sent. Anything else, or a URL with `user:password@` in it, fails boot. Never logged or shown: treat it as a secret |
+| `WEBHOOK_SECRET` | — (unsigned) | Signs each webhook request with HMAC-SHA256 in the `X-Elegoo-Web-Signature` header |
 | `DATA_DIR` | `./data` | Data directory for state, reports, logs |
 | `AI_ENABLED` | `false` | Enable AI print monitoring |
 | `AI_VLM_ENABLED` | `false` | Enable VLM analysis. Opt-in: `AI_ENABLED` alone does **not** turn this on |
@@ -196,6 +198,47 @@ All persistent data lives under `/app/data` inside the container:
 |------|----------|---------|
 | 8088 | HTTP/WS | Web UI, REST API, WebSocket, camera proxy, MCP |
 | 7125 | HTTP/WS | Moonraker compatibility API (for Mainsail/Fluidd/KlipperScreen) |
+
+### Webhook
+
+With `WEBHOOK_URL` set, the service sends a `POST` with a JSON body when one of these
+happens:
+
+```json
+{
+  "version": 1,
+  "event": "print_completed",
+  "timestamp": "2027-01-02T12:00:00.000Z",
+  "data": { "filename": "benchy.gcode", "durationSec": 3600 }
+}
+```
+
+| `event` | `data` |
+|---------|--------|
+| `print_started` | `filename` |
+| `print_completed` | `filename`, `durationSec` |
+| `print_failed` | `filename`, `reason` |
+| `first_layer_complete` | `filename`, `totalLayers`, `durationSec` |
+| `filament_runout` | — (empty object) |
+| `error` | `codes` (numbers), `names` (texts, in the same order) |
+| `ai_alert` | `status` (`warning` or `critical`), `issues` (`type` and `confidence` 0-1 each), `consecutiveWarnings` |
+| `ai_degraded` | `reason` (`camera_unavailable`, `camera_disabled` or `frame_fetch_error`), `since` (time or `null`) — the AI monitor gets no frames and is not watching |
+
+`version` changes only if an existing field does; new fields and events can be added under
+`1`. The body never holds the printer's serial number or address, a token or an image. Joining
+a print that was already running when the service started is not sent as `print_started`.
+
+Each request has 5 seconds to answer. A network error, a `429` or a `5xx` is tried up to
+three times in all; any other error status is final. A redirect is never followed: it counts
+as a network error, so use the receiver's final address. Events are
+sent one at a time, in order, and at most 50 wait, the oldest being dropped first. A retry
+sends the identical body, so a receiver can see the same event twice. **Settings → Webhook**
+shows how the last delivery went.
+
+With `WEBHOOK_SECRET` set, `X-Elegoo-Web-Signature` is `sha256=` followed by the hex
+HMAC-SHA256 of the raw request body. Compute the same over the bytes you received, before
+parsing them, and compare. The format is this service's own: a receiver that expects its own
+format, such as a Discord or Slack incoming webhook, needs something in between.
 
 ### Moonraker clients
 
@@ -309,6 +352,7 @@ src/
 │   ├── config.ts            # Environment-based configuration (.env)
 │   ├── logger.ts            # Winston structured logging with rotation
 │   ├── telegram.ts          # Telegram bot notifications
+│   ├── webhook-notifier.ts  # Opt-in webhook notifications
 │   ├── allowlist.ts         # Who may talk to the Telegram bot
 │   ├── ai-monitor.ts        # AI print monitoring (SigLIP + VLM + motion)
 │   ├── moonraker-compat.ts  # Moonraker API compatibility
@@ -400,7 +444,7 @@ Enable with `AI_ENABLED=true`. Three detection backends run in parallel:
 
 **Zone-aware filtering**: Analysis only runs when `sub_status === 2075` (Printing) AND `zones.current === 'print_area'`. Skipped during heating, filament changes, and when the toolhead is in the cutter/purge area.
 
-**Alert logic**: Each cycle, critical issues add +2 and warnings add +1 to a consecutive counter (OK decays by -1). When the counter reaches `AI_ALERT_THRESHOLD` (default 3), an alert fires and is sent to Telegram (if configured) with a camera snapshot. Alerts are rate-limited by `AI_ALERT_COOLDOWN` (default 300s).
+**Alert logic**: Each cycle, critical issues add +2 and warnings add +1 to a consecutive counter (OK decays by -1). When the counter reaches `AI_ALERT_THRESHOLD` (default 3), an alert fires and is sent to Telegram (if configured) with a camera snapshot, and to the webhook (if configured) without one. Alerts are rate-limited by `AI_ALERT_COOLDOWN` (default 300s).
 
 **Charts**: AI data is shown as 5 score groups: Print in Progress, Spaghetti/Failure, Empty Bed, Paused/Stopped, Other — plus a motion percentage line.
 

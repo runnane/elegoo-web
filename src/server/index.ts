@@ -39,6 +39,8 @@ import { MoonrakerServer } from './moonraker-server.js';
 import { TelegramIntegration } from './telegram.js';
 import { StatePersistence } from './state-persistence.js';
 import { AIMonitor, type AIAlert } from './ai-monitor.js';
+import { forwardAiNotifications } from './ai-notifications.js';
+import { createWebhookNotifier } from './webhook-notifier.js';
 import { PrintReportCollector } from './print-report-collector.js';
 import { getBuildInfo } from './build-info.js';
 import { applyCors, corsHeaders } from './cors.js';
@@ -109,6 +111,10 @@ log.info(`Camera:  ${config.cameraEnabled ? config.cameraUrl : 'disabled'}`);
 log.info(`Data:    ${config.dataDir}`);
 if (config.telegramEnabled) {
   log.info(`Telegram: enabled (progress every ${config.progressInterval}%)`);
+}
+// Never the URL, not even its host: a webhook URL is often a secret in itself (ELEG-252).
+if (config.webhookUrl) {
+  log.info(`Webhook: enabled (${config.webhookSecret ? 'signed' : 'unsigned'})`);
 }
 if (config.aiEnabled) {
   log.info(
@@ -195,6 +201,9 @@ if (config.telegramEnabled) {
   telegram = new TelegramIntegration(store, bridge, config);
 }
 
+// --- Webhook (optional, ELEG-252) — null, with no listener, unless WEBHOOK_URL is set ---
+const webhook = createWebhookNotifier(store, config);
+
 // --- AI Monitor (optional, created early so REST API can reference it) ---
 let aiMonitor: AIMonitor | null = null;
 if (config.aiEnabled) {
@@ -259,6 +268,7 @@ const restHandler = createRestRouter(
   (req, res) => handlePresetsRequest(req, res, presetsDeps),
   printQueue,
   updateChecker,
+  webhook,
 );
 const octoPrintHandler = createOctoPrintRouter(store, bridge, config);
 const moonrakerHandler = createMoonrakerRouter(store, bridge, config);
@@ -368,23 +378,10 @@ if (aiMonitor) {
 
   aiMonitor.on('alert', (alert: AIAlert) => {
     wsTransport.broadcast({ type: 'ai_alert', ...alert });
-    // Also send to Telegram
-    if (telegram) {
-      telegram.sendAIAlert(alert);
-    }
   });
 
-  // The monitor emits `degraded` once per episode (on the transition), and only runs
-  // during a print, so this is one notice per episode during a print (ELEG-168).
-  // A flapping camera starts a new episode each time it recovers, so the same alert
-  // cooldown as AI alerts also bounds this notice.
-  let lastDegradedNotice = 0;
-  aiMonitor.on('degraded', (health: { reason: string | null; since: number | null }) => {
-    const now = Date.now();
-    if (!telegram || now - lastDegradedNotice < config.aiAlertCooldownSec * 1000) return;
-    lastDegradedNotice = now;
-    void telegram.sendAIDegraded(health);
-  });
+  // Alerts and the degraded notice, to Telegram and the webhook.
+  forwardAiNotifications(aiMonitor, telegram, webhook, config.aiAlertCooldownSec * 1000);
 
   aiMonitor.on(
     'ai_chart_data',
@@ -437,6 +434,7 @@ function shutdown(): void {
   moonrakerServer.stop();
   wsTransport.close();
   telegram?.stop();
+  webhook?.stop();
   bridge.disconnect();
   httpServer.close();
   process.exit(0);
