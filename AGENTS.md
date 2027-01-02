@@ -357,9 +357,10 @@ sanitise it — sanitising is a process that fails silently once.
 bundle, written once. Yes → this file or a `.agents/` deep dive. Is it a fact that varies
 per repo? Then it is a manifest field, not prose.
 
-**An agent commits only in the repo it was invoked in.** A lesson that belongs in a
-sibling is ported by filing a linked issue in that repo's project, never by editing its
-checkout.
+**A sibling repo is changed from inside its own context, never by editing its checkout
+from here** (constitution §16): file a linked issue there, then dispatch an agent into
+that repo with its own worktree, instructions, gates and PR. Stopping at the linked issue
+is right when the work in hand does not need the change.
 
 ## Where things are
 

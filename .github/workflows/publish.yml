@@ -17,9 +17,12 @@ name: Publish image
 #
 # WHAT PUBLISHES WHEN
 #
-#   push to main     → latest
-#   push tag v*      → x.y.z, x.y, latest      (a release)
+#   push to main     → latest, sha-<full commit sha>
+#   push tag v*      → x.y.z, x.y, latest, sha-<full commit sha>      (a release)
 #   workflow_dispatch→ whatever the ref implies
+#
+# `sha-<40 hex>` exists so a deploy can pull exactly the commit it was asked for
+# (ELEG-251): by the time it runs, `:latest` may already be a newer one.
 #
 # `latest` tracks MAIN. It originally tracked the newest release tag, on the reasoning
 # that `:latest` should mean "released on purpose" — which is right in a repo that cuts
@@ -79,6 +82,7 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+            type=sha,format=long,prefix=sha-
 
       - uses: docker/build-push-action@v7
         with:
