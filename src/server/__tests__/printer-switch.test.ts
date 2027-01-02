@@ -155,6 +155,24 @@ describe('MqttBridge.retarget', () => {
     expect(t.open).toBe(1);
   });
 
+  it('keeps lastMessageAt for the same serial and clears it for another printer', () => {
+    const sn = `TEST${Math.random().toString(36).slice(2, 10)}`;
+    const t = fakeTransport();
+    const bridge = new MqttBridge(A, 'pw-a', sn, undefined, t.connectFn);
+    bridges.push(bridge);
+    bridge.connect();
+    t.clients[0].emit('message', `elegoo/${sn}/api_status`, Buffer.from('{}'));
+    const heard = bridge.lastMessageAt;
+    expect(heard).toBeGreaterThan(0);
+
+    // The same printer at a new address.
+    bridge.retarget({ ip: B, password: 'pw-a', sn });
+    expect(bridge.lastMessageAt).toBe(heard);
+
+    bridge.retarget({ ip: A, password: 'pw-b', sn: `${sn}-other` });
+    expect(bridge.lastMessageAt).toBeNull();
+  });
+
   it('announces the old connection going away only if it was up', () => {
     const t = fakeTransport();
     const bridge = makeBridge(t);
