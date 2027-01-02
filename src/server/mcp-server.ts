@@ -21,6 +21,12 @@ import type { ServiceConfig } from './config.js';
 import type { AIMonitor } from './ai-monitor.js';
 import type { PrintReportCollector } from './print-report-collector.js';
 import { type PrintQueue, sanitiseStartConfig } from './print-queue.js';
+import {
+  fileMaterials,
+  preflightStart,
+  type SlotMapEntry,
+  usableSlots,
+} from './start-preflight.js';
 import { getBuildInfo } from './build-info.js';
 import { printerCameraReport } from './camera-health.js';
 import { getCameraHealth, getSnapshot } from './rest-api.js';
@@ -33,6 +39,7 @@ import {
   isJobActive,
   isPaused,
   mqttPhaseMessage,
+  type CanvasInfo,
 } from '../types.js';
 import { getLogger } from './logger.js';
 import { authorize, extractKey, guardHttp, UNAUTHORIZED_MESSAGE } from './write-auth.js';
@@ -48,6 +55,9 @@ const txt = (text: string) => ({ content: [{ type: 'text' as const, text }] });
 const err = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 const json = (obj: unknown) => txt(JSON.stringify(obj, null, 2));
 const needConn = (bridge: MqttBridge) => (bridge.isConnected ? null : err('Printer not connected'));
+
+/** Bridges with a `start_print` in progress. Module-wide: each MCP session has its own server. */
+const startsInFlight = new WeakSet<MqttBridge>();
 
 /** Optional service dependencies for composite overview, camera, queue, and report tools. */
 export interface McpDeps {
@@ -851,27 +861,101 @@ export function createMcpServer(store: StateStore, bridge: MqttBridge, deps?: Mc
   writeTool(
     'start_print',
     {
-      description: 'Start printing a file (optional CANVAS slot_map and print options)',
+      description:
+        'Start printing a file. With a CANVAS connected, the slots and the material the file was sliced for are read from the printer first. Omit slot to use the only slot holding that material; the start is refused if several or none do, or if the named slot is empty or holds something else. If no slot is usable (no CANVAS connected, or all slots empty), a start that names no slot and no material prints from what is loaded, and the answer says so. Reports whether the printer accepted the job.',
       inputSchema: {
         filename: z.string().min(1).describe('Filename to print'),
         source: z.enum(['local', 'u-disk']).optional().describe('Storage (default local)'),
+        slot: z
+          .number()
+          .int()
+          .min(1)
+          .max(4)
+          .optional()
+          .describe('CANVAS slot (1-4) for a single-filament file. Use config.slot_map for more'),
+        expect_material: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Material the slots must hold, e.g. ABS. Defaults to what the file was sliced for',
+          ),
+        skip_slot_check: z
+          .boolean()
+          .optional()
+          .describe(
+            'Start without these checks and let the printer choose any tray not named. It can pick the wrong material, so only when the user asked for it',
+          ),
         config: startConfigSchema,
       },
     },
     async (args) => {
       const c = needConn(bridge);
       if (c) return c;
-      if (isJobActive(store.status)) {
-        return err('"start_print" refused: Printer already has an active print job.');
+      const busy = () =>
+        isJobActive(store.status)
+          ? err('"start_print" refused: Printer already has an active print job.')
+          : null;
+      const b = busy();
+      if (b) return b;
+      if (startsInFlight.has(bridge)) {
+        return err('"start_print" refused: another start is still waiting for the printer.');
       }
-      const cleanConfig = sanitiseStartConfig(args.config);
-      const payload: Record<string, unknown> = {
-        filename: args.filename,
-        storage_media: args.source ?? 'local',
-      };
-      if (cleanConfig) payload.config = cleanConfig;
-      sendCommand(1020, payload);
-      return txt(`Starting: ${args.filename}`);
+      startsInFlight.add(bridge);
+      try {
+        // Ask the printer, not the store: a spool may have been changed since the last update.
+        const fresh = await bridge.requestCommand(2005, {});
+        const info = fresh.ok ? (fresh.result.canvas_info as CanvasInfo | undefined) : undefined;
+        const canvas = Array.isArray(info?.canvas_list) ? (info ?? null) : null;
+        const cleanConfig = sanitiseStartConfig(args.config);
+        const slotMap = cleanConfig?.slot_map as SlotMapEntry[] | undefined;
+        const named = args.slot !== undefined || !!slotMap?.length;
+        // A reply without slots only passes for a printer that has never reported a CANVAS.
+        if (!canvas && (named || !args.skip_slot_check) && (!fresh.ok || store.canvas)) {
+          const why = fresh.ok ? 'the reply had none' : fresh.error;
+          return err(
+            `"start_print" refused: could not read the CANVAS slots (${why}). Try again, or pass skip_slot_check, without a slot, slot_map or expect_material, to let the printer choose.`,
+          );
+        }
+        const storage = args.source ?? 'local';
+        // Without a usable slot there is nothing to compare the file's materials with.
+        const detail = usableSlots(canvas).length
+          ? await bridge.requestCommand(1046, { storage_media: storage, filename: args.filename })
+          : null;
+        if (detail && !detail.ok && !args.skip_slot_check) {
+          return err(
+            `"start_print" refused: could not read which materials ${args.filename} needs (${detail.error}).`,
+          );
+        }
+        const check = preflightStart(canvas, {
+          slot: args.slot,
+          slotMap,
+          expectMaterial: args.expect_material,
+          fileMaterials: detail?.ok ? fileMaterials(detail.result) : undefined,
+          skipCheck: args.skip_slot_check,
+        });
+        if (!check.ok) return err(`"start_print" refused: ${check.error}`);
+        const payload: Record<string, unknown> = {
+          filename: args.filename,
+          storage_media: storage,
+        };
+        const config = check.slotMap ? { ...cleanConfig, slot_map: check.slotMap } : cleanConfig;
+        if (config) payload.config = config;
+        // Reading the slots took time: the screen or the queue may have started a job in it.
+        const changed = needConn(bridge) ?? busy();
+        if (changed) return changed;
+        const reply = await bridge.requestCommand(1020, payload, 15_000);
+        if (reply.ok) return txt(`Started: ${args.filename}, ${check.summary}`);
+        if (reply.errorCode !== undefined || reply.refused) {
+          return err(`The printer refused to start ${args.filename}: ${reply.error}`);
+        }
+        // A timeout or a dropped connection: the printer may well have received it.
+        return err(
+          `Start sent for ${args.filename}, but not confirmed (${reply.error}). It may be printing: check print_progress before trying again.`,
+        );
+      } finally {
+        startsInFlight.delete(bridge);
+      }
     },
   );
 

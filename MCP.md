@@ -138,7 +138,7 @@ Open — no key needed.
 
 | Tool | Parameters | Description |
 |------|-----------|-------------|
-| `start_print` | `filename`, `source?` (local\|u-disk, default local), `config?` (`slot_map`, `print_layout`, `delay_video`, `printer_check`, `bedlevel_force`) | Start printing a file (refused if a job is already active) |
+| `start_print` | `filename`, `source?` (local\|u-disk, default local), `slot?` (1-4), `expect_material?`, `skip_slot_check?`, `config?` (`slot_map`, `print_layout`, `delay_video`, `printer_check`, `bedlevel_force`) | Start printing a file and report whether the printer accepted it. With a CANVAS connected, the slots and the material the file was sliced for are read from the printer first. Without a `slot`, the only slot holding that material is used, going by its type and its name: one named as a fibre-filled variant (`PETG-CF` for a `PETG` file), without the material in its name, or with a name that contradicts its type (`ABS` on type `PLA`), has to be named to be used. The start is refused if several or none hold it, if the named slot is empty or holds another type, or if the slots or the file cannot be read. If no slot is usable (no CANVAS connected, or every slot empty), a start that names no slot and no `expect_material` prints from what is loaded in the printer, and the answer says that no slot was usable. One that names either is refused, except that a `slot_map` is sent unchecked if the printer reports no CANVAS at all. A slot named for its variant is accepted, and the answer says so. If the file names no material, name a `slot`: it is used unchecked and the answer says so. `expect_material` replaces the material from the file, and then a slot of the same type named for a variant is refused too; use `config.slot_map` for several filaments. Every tool the file uses must be mapped. `skip_slot_check` starts without comparing materials and lets the printer choose any tray not named, which can be the wrong material; a slot that is named must still be readable and not empty. Refused if a job is already active. Only this tool checks slots: `send_command` 1020, the queue and the Moonraker and OctoPrint APIs do not |
 | `pause_print` | — | Pause current print |
 | `resume_print` | — | Resume paused print |
 | `stop_print` | — | Stop/cancel current print |
@@ -225,9 +225,15 @@ Open — no key needed.
 { "method": "tools/call", "params": { "name": "set_temperature", "arguments": { "nozzle": 210 } } }
 ```
 
-### Start a print with Canvas slot mapping
+### Start a single-filament print from a Canvas slot
 ```json
-{ "method": "tools/call", "params": { "name": "start_print", "arguments": { "filename": "model.gcode", "config": { "slot_map": [{ "t": 0, "canvas_id": 0, "tray_id": 1 }] } } } }
+{ "method": "tools/call", "params": { "name": "start_print", "arguments": { "filename": "model.gcode", "slot": 2, "expect_material": "PLA" } } }
+```
+
+### Start a multi-filament print with Canvas slot mapping
+`t` is the tool in the file. `canvas_id` and `tray_id` count from 0, so slot 2 is `tray_id` 1.
+```json
+{ "method": "tools/call", "params": { "name": "start_print", "arguments": { "filename": "model.gcode", "config": { "slot_map": [{ "t": 0, "canvas_id": 0, "tray_id": 1 }, { "t": 1, "canvas_id": 0, "tray_id": 2 }] } } } }
 ```
 
 ### Get last 10 events
