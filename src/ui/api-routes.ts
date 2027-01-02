@@ -33,7 +33,11 @@ export const REST_ROUTES: readonly ApiRoute[] = [
     '/api/update',
     'Read-only update availability against GitHub Releases (opt-in via UPDATE_CHECK_ENABLED; ?refresh=1, capped at one fetch per 60 s)',
   ),
-  r('GET', '/api/status', 'Full printer state (attributes, status, canvas, files)'),
+  r(
+    'GET',
+    '/api/status',
+    'Full printer state (attributes, status, canvas, files) and connection (live, lastMessageAt, ageSec)',
+  ),
   r('GET', '/api/snapshot', 'JPEG camera snapshot'),
   r('GET', '/api/stream', 'MJPEG camera stream proxy'),
   r('GET', '/api/stream/overlay', 'MJPEG stream with status overlay'),
