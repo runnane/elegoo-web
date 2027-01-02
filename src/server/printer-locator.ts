@@ -36,12 +36,17 @@ export function acceptReply(raw: string, from: string, sn: string, lastIp: strin
   }
 }
 
-/** One discovery broadcast on the last known /24. Resolves to the address, or `null`. */
+/**
+ * One discovery broadcast on the last known /24. Resolves to the address, or `null`.
+ * `target` overrides where the request is sent, so a test can stay on loopback.
+ */
 export function discoverPrinter(
   sn: string,
   lastIp: string,
   timeoutMs = 2000,
+  target: { address?: string; port?: number } = {},
 ): Promise<string | null> {
+  const { address = `${subnet24(lastIp)}.255`, port = DISCOVERY_PORT } = target;
   return new Promise((resolve) => {
     const socket = createSocket('udp4');
     let done = false;
@@ -62,7 +67,7 @@ export function discoverPrinter(
     });
     socket.bind(() => {
       socket.setBroadcast(true);
-      socket.send(DISCOVERY_REQUEST, DISCOVERY_PORT, `${subnet24(lastIp)}.255`, (err) => {
+      socket.send(DISCOVERY_REQUEST, port, address, (err) => {
         if (err) finish(null);
       });
     });
