@@ -197,6 +197,8 @@ Open — no key needed.
 
 **`send_command` follows the same print guard**, by method number, so it is no way around it.
 
+With `wait_ms`, the reply to a method about the printer's auth token (1049, 1050, 1053) comes back with every value except `error_code` as `[redacted]`.
+
 ## Error Handling
 
 - A gated tool called without the key returns `isError: true` naming `SERVICE_API_KEY` (see [Authentication](#authentication)); a wrong key is an HTTP 401.
