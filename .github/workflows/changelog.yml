@@ -47,7 +47,9 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - run: pnpm install --frozen-lockfile
+      # No install scripts (ELEG-261): this job runs one tsx script, and onnxruntime-node's
+      # postinstall downloads native libraries. That download timing out read as a bad subject.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
 
       # First line of every commit message, as a JSON array, in PR order. `--paginate` so a
       # PR past the 30-commit page still gets counted — only the count matters for which
