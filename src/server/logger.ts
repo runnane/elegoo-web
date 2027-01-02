@@ -4,7 +4,6 @@ import { mkdirSync } from 'fs';
 
 const { combine, timestamp, printf, colorize, json } = winston.format;
 
-let logger: winston.Logger;
 let eventLogger: winston.Logger | null = null;
 
 const prettyConsole = printf(({ level, message, timestamp: ts, module: mod, ...rest }) => {
@@ -13,11 +12,29 @@ const prettyConsole = printf(({ level, message, timestamp: ts, module: mod, ...r
   return `${ts} ${level} ${prefix} ${message}${extra}`;
 });
 
+/**
+ * The one root logger, console-only until `initLogger` adds the files.
+ *
+ * It is **reconfigured in place, never replaced** (ELEG-260). Most modules take their
+ * logger at module level, and ESM evaluates those imports before `index.ts` can call
+ * `initLogger`. A child writes through the root it was made from, so replacing the root
+ * left every such module on the console alone, missing from service.log and error.log.
+ */
+const logger = winston.createLogger({
+  level: 'info',
+  format: combine(timestamp({ format: 'YYYY-MM-DD HH:mm:ss' })),
+  transports: [
+    new winston.transports.Console({
+      format: combine(colorize(), prettyConsole),
+    }),
+  ],
+});
+
 export function initLogger(dataDir: string): winston.Logger {
   const logDir = path.join(dataDir, 'logs');
   mkdirSync(logDir, { recursive: true });
 
-  logger = winston.createLogger({
+  logger.configure({
     level: 'info',
     format: combine(timestamp({ format: 'YYYY-MM-DD HH:mm:ss' })),
     transports: [
@@ -62,18 +79,6 @@ export function initLogger(dataDir: string): winston.Logger {
 }
 
 export function getLogger(module?: string): winston.Logger {
-  if (!logger) {
-    // Fallback: create a console-only logger if initLogger hasn't been called
-    logger = winston.createLogger({
-      level: 'info',
-      format: combine(timestamp({ format: 'YYYY-MM-DD HH:mm:ss' })),
-      transports: [
-        new winston.transports.Console({
-          format: combine(colorize(), prettyConsole),
-        }),
-      ],
-    });
-  }
   return module ? logger.child({ module }) : logger;
 }
 
