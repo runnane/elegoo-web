@@ -109,7 +109,10 @@ connected printer is printing.
 
 **`PRINTER_AUTO_LOCATE` is off by default because it trusts the network.** Discovery replies
 are not authenticated, so a host on the same `/24` that answers with the printer's serial
-number while the printer is unreachable is sent its access code.
+number while the printer is unreachable is sent its access code. **The serial is not a secret
+and does not act as a password:** the printer gives it to any discovery request, and the open
+`GET /api/printers` returns it. The option needs a known serial (`PRINTER_SN`, or one learned on
+an earlier connection); without one it skips the search silently.
 
 Three things make this sharper than a typical "no auth" note:
 

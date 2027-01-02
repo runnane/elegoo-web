@@ -55,7 +55,7 @@ import {
   type PresetsRouteDeps,
   type ResolvedPreset,
 } from './connection-presets.js';
-import { PrinterLocator } from './printer-locator.js';
+import { followPrinter } from './follow-printer.js';
 
 const config = loadConfig();
 initLogger(config.dataDir);
@@ -230,23 +230,14 @@ const presetsDeps: PresetsRouteDeps = {
   },
 };
 
-// Follow the printer when DHCP moves it. Same printer, so its state and queue are kept.
-const locator = new PrinterLocator({
+// Follow the printer when DHCP moves it. Does nothing unless PRINTER_AUTO_LOCATE=true.
+const locator = followPrinter({
+  config,
+  presets,
   bridge,
-  onMoved: (ip) => {
-    presets.rememberIp(presets.active().id, ip);
-    const p = presets.active();
-    applyActivePrinter(p);
-    bridge.retarget({
-      ip,
-      password: p.password,
-      sn: bridge.serialNumber,
-      onSnLearned: (sn) => presets.rememberSn(p.id, sn),
-    });
-    resetCameraForPrinterSwitch(config);
-  },
+  applyActivePrinter,
+  resetCamera: resetCameraForPrinterSwitch,
 });
-if (config.printerAutoLocate) locator.start();
 
 // The one update checker (ELEG-216). Zero outbound requests unless UPDATE_CHECK_ENABLED=true.
 const { comparedVersion, versionLabel } = resolveRunningVersion();
